@@ -73,7 +73,7 @@ func newCalGetCmd() *cobra.Command {
 
 func newCalCreateCmd() *cobra.Command {
 	var mailbox, subject, start, end, tz, location, bodyFile string
-	var attendees []string
+	var attendees, categories []string
 	var allDay bool
 	cmd := &cobra.Command{
 		Use:   "create --subject <s> --start <t> --end <t>",
@@ -88,6 +88,7 @@ func newCalCreateCmd() *cobra.Command {
 				return err
 			}
 			ev.AllDay = allDayFlag(cmd, allDay)
+			ev.Categories = categories
 			data, err := client.Calendar().Create(cmd.Context(), mbx, ev)
 			if err != nil {
 				return err
@@ -96,13 +97,14 @@ func newCalCreateCmd() *cobra.Command {
 		},
 	}
 	addEventFlags(cmd, &mailbox, &subject, &start, &end, &tz, &location, &bodyFile, &attendees, &allDay)
+	addCategoryFlag(cmd, &categories)
 	return cmd
 }
 
 func newCalUpdateCmd() *cobra.Command {
 	var mailbox, subject, start, end, tz, location, bodyFile string
-	var attendees []string
-	var allDay bool
+	var attendees, categories []string
+	var allDay, clearCategories bool
 	cmd := &cobra.Command{
 		Use:   "update <event-id>",
 		Short: "Update fields of an event (only provided fields change)",
@@ -123,7 +125,8 @@ func newCalUpdateCmd() *cobra.Command {
 			ev := calendar.Event{
 				Subject: subject, Body: body, Start: start, End: end,
 				TimeZone: tz, Location: location, Attendees: attendees,
-				AllDay: allDayFlag(cmd, allDay),
+				AllDay:     allDayFlag(cmd, allDay),
+				Categories: categories, ClearCategories: clearCategories,
 			}
 			data, err := client.Calendar().Update(cmd.Context(), mbx, args[0], ev)
 			if err != nil {
@@ -133,6 +136,9 @@ func newCalUpdateCmd() *cobra.Command {
 		},
 	}
 	addEventFlags(cmd, &mailbox, &subject, &start, &end, &tz, &location, &bodyFile, &attendees, &allDay)
+	addCategoryFlag(cmd, &categories)
+	cmd.Flags().BoolVar(&clearCategories, "clear-categories", false, "remove all categories from the event")
+	cmd.MarkFlagsMutuallyExclusive("category", "clear-categories")
 	return cmd
 }
 
@@ -231,6 +237,13 @@ func addEventFlags(cmd *cobra.Command, mailbox, subject, start, end, tz, locatio
 	cmd.Flags().StringSliceVar(attendees, "attendee", nil, "attendee address (repeatable)")
 	cmd.Flags().BoolVar(allDay, "all-day", false, "all-day event: --start/--end are dates (2026-06-10), --end = last day, optional; "+
 		"--all-day=false on update turns it back into a timed event")
+}
+
+// addCategoryFlag wires the repeatable --category. StringArray (not Slice) so
+// a category name containing a comma is kept whole.
+func addCategoryFlag(cmd *cobra.Command, categories *[]string) {
+	cmd.Flags().StringArrayVar(categories, "category", nil,
+		"Outlook category name, e.g. Privat (repeatable; use an existing category — unknown names show without colour)")
 }
 
 // allDayFlag maps --all-day to the event's tri-state: nil when the flag was

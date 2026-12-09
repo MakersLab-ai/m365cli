@@ -287,3 +287,86 @@ func TestBuildEventPatchSwitchToTimed(t *testing.T) {
 		t.Errorf("start = %s", d)
 	}
 }
+
+// --- categories ---
+
+func TestBuildEventSetsTrimmedCategories(t *testing.T) {
+	payload, err := BuildEvent(Event{
+		Subject: "S", Start: "2026-06-10T10:00:00", End: "2026-06-10T10:30:00",
+		Categories: []string{" Privat ", "Kunde"},
+	})
+	if err != nil {
+		t.Fatalf("BuildEvent: %v", err)
+	}
+	cats, _ := decode(t, payload)["categories"].([]any)
+	if len(cats) != 2 || cats[0] != "Privat" || cats[1] != "Kunde" {
+		t.Errorf("categories = %v, want [Privat Kunde]", cats)
+	}
+}
+
+func TestBuildEventOmitsCategoriesWhenNone(t *testing.T) {
+	payload, err := BuildEvent(Event{Subject: "S", Start: "2026-06-10T10:00:00", End: "2026-06-10T10:30:00"})
+	if err != nil {
+		t.Fatalf("BuildEvent: %v", err)
+	}
+	if _, ok := decode(t, payload)["categories"]; ok {
+		t.Errorf("categories must be absent when none given: %s", payload)
+	}
+}
+
+func TestBuildEventRejectsEmptyCategory(t *testing.T) {
+	_, err := BuildEvent(Event{
+		Subject: "S", Start: "2026-06-10T10:00:00", End: "2026-06-10T10:30:00",
+		Categories: []string{"Privat", "  "},
+	})
+	if err == nil {
+		t.Error("BuildEvent must reject an empty category name")
+	}
+}
+
+func TestBuildEventRejectsClearCategories(t *testing.T) {
+	_, err := BuildEvent(Event{
+		Subject: "S", Start: "2026-06-10T10:00:00", End: "2026-06-10T10:30:00",
+		ClearCategories: true,
+	})
+	if err == nil {
+		t.Error("BuildEvent must reject --clear-categories (create has nothing to clear)")
+	}
+}
+
+func TestBuildEventPatchSetsCategoriesOnly(t *testing.T) {
+	payload, err := BuildEventPatch(Event{Categories: []string{"Privat"}})
+	if err != nil {
+		t.Fatalf("BuildEventPatch: %v", err)
+	}
+	m := decode(t, payload)
+	if len(m) != 1 {
+		t.Errorf("patch must carry only categories, got %s", payload)
+	}
+	cats, _ := m["categories"].([]any)
+	if len(cats) != 1 || cats[0] != "Privat" {
+		t.Errorf("categories = %v", cats)
+	}
+}
+
+func TestBuildEventPatchClearCategoriesSendsEmptyArray(t *testing.T) {
+	payload, err := BuildEventPatch(Event{ClearCategories: true})
+	if err != nil {
+		t.Fatalf("BuildEventPatch: %v", err)
+	}
+	if string(payload) != `{"categories":[]}` {
+		t.Errorf("payload = %s, want {\"categories\":[]}", payload)
+	}
+}
+
+func TestBuildEventPatchCategoryAndClearConflict(t *testing.T) {
+	if _, err := BuildEventPatch(Event{Categories: []string{"Privat"}, ClearCategories: true}); err == nil {
+		t.Error("BuildEventPatch must reject --category together with --clear-categories")
+	}
+}
+
+func TestBuildEventPatchRejectsEmptyCategory(t *testing.T) {
+	if _, err := BuildEventPatch(Event{Categories: []string{""}}); err == nil {
+		t.Error("BuildEventPatch must reject an empty category name")
+	}
+}

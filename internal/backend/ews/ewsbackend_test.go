@@ -226,3 +226,19 @@ func TestAllDayEventIsUnsupportedOnEWS(t *testing.T) {
 		t.Errorf("Calendar.Update all-day: want ErrUnsupported, got %v", err)
 	}
 }
+
+func TestCategoriesAreUnsupportedOnEWS(t *testing.T) {
+	be := newBackend(t, findItemSuccess)
+	ctx := context.Background()
+	for name, ev := range map[string]calendar.Event{
+		"set":   {Subject: "S", Start: "2026-06-10T10:00:00", End: "2026-06-10T10:30:00", Categories: []string{"Privat"}},
+		"clear": {ClearCategories: true},
+	} {
+		if _, err := be.Calendar().Create(ctx, mbx, ev); !errors.Is(err, backend.ErrUnsupported) {
+			t.Errorf("Calendar.Create categories (%s): want ErrUnsupported, got %v", name, err)
+		}
+		if _, err := be.Calendar().Update(ctx, mbx, "id", ev); !errors.Is(err, backend.ErrUnsupported) {
+			t.Errorf("Calendar.Update categories (%s): want ErrUnsupported, got %v", name, err)
+		}
+	}
+}

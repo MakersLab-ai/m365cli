@@ -195,7 +195,7 @@ func TestCalendarListEventsBranch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	wantURI := "/users/agent@example.com/events?$top=25&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,attendees,isAllDay,onlineMeetingUrl"
+	wantURI := "/users/agent@example.com/events?$top=25&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,attendees,isAllDay,onlineMeetingUrl,categories"
 	if cap.uri != wantURI {
 		t.Errorf("request uri = %q, want %q", cap.uri, wantURI)
 	}
@@ -214,7 +214,7 @@ func TestCalendarListCalendarViewBranch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	wantURI := "/users/agent@example.com/calendarView?startDateTime=2026-06-10T00%3A00%3A00&endDateTime=2026-06-11T00%3A00%3A00&$top=25&$select=id,subject,start,end,location,organizer,attendees,isAllDay,onlineMeetingUrl&$orderby=start/dateTime"
+	wantURI := "/users/agent@example.com/calendarView?startDateTime=2026-06-10T00%3A00%3A00&endDateTime=2026-06-11T00%3A00%3A00&$top=25&$select=id,subject,start,end,location,organizer,attendees,isAllDay,onlineMeetingUrl,categories&$orderby=start/dateTime"
 	if cap.uri != wantURI {
 		t.Errorf("request uri = %q, want %q", cap.uri, wantURI)
 	}
@@ -270,6 +270,31 @@ func TestCalendarUpdateBackToTimedPatchesIsAllDayFalse(t *testing.T) {
 	}
 	if cap.method != http.MethodPatch || !strings.Contains(cap.body, `"isAllDay":false`) {
 		t.Errorf("Update %s body %s, want PATCH with isAllDay:false", cap.method, cap.body)
+	}
+}
+
+func TestCalendarGetSelectsCategories(t *testing.T) {
+	var cap capture
+	be := newBackend(t, mailboxCfg(), &cap, http.StatusOK, `{"id":"E1","categories":["Privat"]}`)
+
+	if _, err := be.Calendar().Get(context.Background(), mbx, "E1"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	wantURI := "/users/agent@example.com/events/E1?$select=id,subject,start,end,location,organizer,attendees,isAllDay,onlineMeetingUrl,categories,body"
+	if cap.uri != wantURI {
+		t.Errorf("request uri = %q, want %q", cap.uri, wantURI)
+	}
+}
+
+func TestCalendarUpdatePatchesCategories(t *testing.T) {
+	var cap capture
+	be := newBackend(t, mailboxCfg(), &cap, http.StatusOK, `{"id":"e1"}`)
+	_, err := be.Calendar().Update(context.Background(), mbx, "e1", calendar.Event{Categories: []string{"Privat"}})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if cap.method != http.MethodPatch || cap.body != `{"categories":["Privat"]}` {
+		t.Errorf("Update %s body %s, want PATCH {\"categories\":[\"Privat\"]}", cap.method, cap.body)
 	}
 }
 
