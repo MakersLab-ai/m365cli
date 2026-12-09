@@ -145,6 +145,16 @@ m365 calendar create --subject "Urlaub" --all-day \
 m365 calendar update <event-id> --all-day --start 2026-06-10 --timezone "Europe/Vienna" --json
 m365 calendar update <event-id> --all-day=false \
   --start 2026-06-10T09:00:00 --end 2026-06-10T10:00:00 --timezone "Europe/Vienna" --json
+
+# Categories (Outlook colour categories). Use the EXACT name of a category that
+# already exists in the user's Outlook (e.g. "Privat"); a name not in their
+# category list is still saved but shows without colour. Repeatable. Needs only
+# Calendars.ReadWrite (same as create/update). `calendar list/get` return a
+# `categories` array. Graph backend only — EWS refuses these flags.
+m365 calendar create --subject "Zahnarzt" --category "Privat" \
+  --start 2026-06-10T10:00:00 --end 2026-06-10T11:00:00 --timezone "Europe/Vienna" --json
+m365 calendar update <event-id> --category "Privat" --category "Kunde" --json   # replaces the set
+m365 calendar update <event-id> --clear-categories --json                       # removes all
 m365 calendar delete <event-id> --json
 
 m365 contacts add --email ada@contoso.com --given Ada --surname Lovelace --json

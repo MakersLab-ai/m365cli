@@ -12,7 +12,7 @@ import (
 
 type calSvc struct{ c *graph.Client }
 
-const eventSelect = "id,subject,start,end,location,organizer,attendees,isAllDay,onlineMeetingUrl"
+const eventSelect = "id,subject,start,end,location,organizer,attendees,isAllDay,onlineMeetingUrl,categories"
 
 func (s calSvc) List(ctx context.Context, mailbox string, opts backend.CalListOpts) ([]byte, error) {
 	var suffix string

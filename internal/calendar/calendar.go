@@ -24,6 +24,35 @@ type Event struct {
 	// AllDay sets Graph's isAllDay. nil leaves it untouched (update) / timed
 	// (create). For true, Start/End are dates — see allDayRange.
 	AllDay *bool
+	// Categories are Outlook category names (e.g. "Privat"). A name that is
+	// not in the mailbox's master category list shows without colour.
+	Categories []string
+	// ClearCategories removes all categories (update only).
+	ClearCategories bool
+}
+
+// categories validates the category input and returns the trimmed names to
+// send, or nil when the event leaves categories untouched. A clear returns an
+// empty, non-nil slice so it marshals as [].
+func (e Event) categories() ([]string, error) {
+	if e.ClearCategories {
+		if len(e.Categories) > 0 {
+			return nil, fmt.Errorf("--category and --clear-categories are mutually exclusive")
+		}
+		return []string{}, nil
+	}
+	if len(e.Categories) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(e.Categories))
+	for _, c := range e.Categories {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			return nil, fmt.Errorf("--category must not be empty")
+		}
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 type dateTimeZone struct {
@@ -50,6 +79,13 @@ func BuildEvent(e Event) ([]byte, error) {
 	} else if e.Start == "" || e.End == "" {
 		return nil, fmt.Errorf("event requires both --start and --end")
 	}
+	if e.ClearCategories {
+		return nil, fmt.Errorf("--clear-categories only applies to update")
+	}
+	cats, err := e.categories()
+	if err != nil {
+		return nil, err
+	}
 	tz := e.TimeZone
 	if tz == "" {
 		tz = defaultTimeZone
@@ -71,6 +107,9 @@ func BuildEvent(e Event) ([]byte, error) {
 	}
 	if len(e.Attendees) > 0 {
 		out["attendees"] = buildAttendees(e.Attendees)
+	}
+	if cats != nil {
+		out["categories"] = cats
 	}
 	return json.Marshal(out)
 }
@@ -115,6 +154,13 @@ func BuildEventPatch(e Event) ([]byte, error) {
 	}
 	if len(e.Attendees) > 0 {
 		out["attendees"] = buildAttendees(e.Attendees)
+	}
+	cats, err := e.categories()
+	if err != nil {
+		return nil, err
+	}
+	if cats != nil {
+		out["categories"] = cats
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("nothing to update: provide at least one field")

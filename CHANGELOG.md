@@ -2,6 +2,22 @@
 
 ## v0.3.1 (unreleased)
 
+### calendar: Outlook categories
+
+- `m365 calendar create` and `update` take `--category <name>` (repeatable;
+  names are trimmed, empty names are refused). `update --clear-categories`
+  removes all categories (sends `"categories": []`); it cannot be combined with
+  `--category`. Graph: `categories` on the event payload / PATCH.
+- `calendar list` and `get` (Graph) now `$select` `categories`, so the JSON
+  carries a `categories` array — additive.
+- EWS refuses `--category` / `--clear-categories` with `ErrUnsupported`
+  instead of dropping them silently; EWS list/get are unchanged.
+- Use the exact name of an existing Outlook category (e.g. `Privat`); an
+  unknown name is saved but shows without colour. No extra permission —
+  `Calendars.ReadWrite` as for create/update.
+
+Why: a customer's assistant wanted to colour-code Outlook events.
+
 ### mail: `--bcc` on send, draft and reply
 
 - `m365 mail send`, `draft` and `reply` take `--bcc` (repeatable or
