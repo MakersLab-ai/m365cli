@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.4.0 (proposed, unreleased)
+
+### mail: folders, `--folder`, `move` — and deliberately no delete
+
+- **`m365 mail folders [--mailbox X]`** lists the whole visible folder tree:
+  `id`, `displayName`, `path` (e.g. `Posteingang/Projekte/2026`),
+  `parentFolderId`, `totalItemCount`, `unreadItemCount`, `childFolderCount`,
+  and `wellKnownName` where it is a standard folder. Graph only returns the
+  top level of `mailFolders`, so the CLI walks `childFolders` on every level
+  and follows `@odata.nextLink` on each page (nextLinks get the same host +
+  mailbox check as delta links). Hidden folders are left out. `wellKnownName`
+  comes from looking up the six standard names, since Graph v1.0 has no such
+  property.
+- **`--folder <name|path|id>` on `mail list` and `mail search`** reads
+  `mailFolders/{id}/messages`. Accepted: `inbox`, `sentitems`, `drafts`,
+  `deleteditems`, `archive`, `junkemail`; a display path (case-insensitive;
+  the first segment may be a well-known name, so `Inbox/Projekte` matches
+  `Posteingang/Projekte`); or a folder id. An ambiguous path fails and names
+  each candidate's path and id; a missing one fails too. **Without `--folder`
+  nothing changes** (same request, byte for byte).
+- **`m365 mail move <message-id> --to <name|path|id>`** — Graph
+  `POST messages/{id}/move`. The envelope reports the **new** id (a move
+  creates a new item) plus `previousId` and `parentFolderId`. Targets under
+  `recoverableitems*` and `searchfolders` are refused before any request; ids
+  are only accepted if they belong to the visible tree, so a recoverable-items
+  folder id cannot be used either. `--to deleteditems` is how mail is
+  "deleted".
+- **No delete.** There is no `mail delete`, no `DELETE` on messages and no
+  `permanentDelete`. Tests enforce it: the fake mailbox fails on any DELETE or
+  permanentDelete, and a source scan fails if `permanentDelete` appears or
+  `DeleteForMailbox` is used for anything other than calendar events.
+- `allowed_mailboxes` applies to `folders`, `move` and `--folder` like
+  everywhere else (refused before any request).
+- **EWS:** `folders`, `move` and `--folder` return `operation not supported`
+  (instead of silently listing the inbox). No EWS move without a separate
+  decision.
+- **Permissions:** move needs `Mail.ReadWrite` (RBAC `Application
+  Mail.ReadWrite`); there is no smaller role, and Microsoft-side it would
+  also allow deleting — the CLI is the lock. Reading folders alone works with
+  `Mail.ReadBasic.All` / `Mail.Read`.
+- Skill: new verbs, plus the rule "move/sort mail only through `m365`, never
+  through your own Graph script; delete = move to deleteditems".
+
+Why: a customer's agent has to pick and search folders in two mailboxes and
+sort mail into them, where "delete" may only mean "into Deleted Items".
+
 ## v0.3.1 (unreleased)
 
 ### calendar: Outlook categories

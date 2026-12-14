@@ -125,6 +125,20 @@ func TestUnimplementedReturnErrUnsupported(t *testing.T) {
 	be := newBackend(t, findItemSuccess)
 	ctx := context.Background()
 	// Deferred/cloud-only surfaces still report ErrUnsupported.
+	// Folders, move and --folder are Graph-only; --folder must not silently
+	// fall back to the inbox / whole mailbox.
+	if _, err := be.Mail().Folders(ctx, mbx); !errors.Is(err, backend.ErrUnsupported) {
+		t.Errorf("Mail.Folders: want ErrUnsupported, got %v", err)
+	}
+	if _, err := be.Mail().Move(ctx, mbx, "id", "deleteditems"); !errors.Is(err, backend.ErrUnsupported) {
+		t.Errorf("Mail.Move: want ErrUnsupported, got %v", err)
+	}
+	if _, err := be.Mail().List(ctx, mbx, backend.ListOpts{Max: 1, Folder: "inbox"}); !errors.Is(err, backend.ErrUnsupported) {
+		t.Errorf("Mail.List --folder: want ErrUnsupported, got %v", err)
+	}
+	if _, err := be.Mail().Search(ctx, mbx, backend.SearchOpts{Query: "x", Max: 1, Folder: "inbox"}); !errors.Is(err, backend.ErrUnsupported) {
+		t.Errorf("Mail.Search --folder: want ErrUnsupported, got %v", err)
+	}
 	if _, err := be.Calendar().FreeBusy(ctx, mbx, backend.ScheduleQuery{}); !errors.Is(err, backend.ErrUnsupported) {
 		t.Errorf("Calendar.FreeBusy: want ErrUnsupported, got %v", err)
 	}

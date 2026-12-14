@@ -102,6 +102,7 @@ in **[docs/ews-setup.md](docs/ews-setup.md)**.
 m365 doctor    [--live]                                     # config + token health
 m365 mail      list read search send draft reply
                attachments get-attachment
+               folders move                                 # no delete — "delete" = move to deleteditems
                watch poll                                   # scoped by allowed_mailboxes
 m365 calendar  list get create update delete
                freebusy find-times                          # scoped by allowed_mailboxes
@@ -115,8 +116,30 @@ Run `m365 <domain> --help` or `m365 <domain> <verb> --help` for flags.
 The full command set above runs against the **cloud (Graph)** backend. The
 **on-premise (EWS)** backend covers mail (incl. reply/attachments), calendar
 list/get/create/update/delete, and `mail watch poll`; `calendar freebusy`/
-`find-times`, `contacts`, and `drive`/`sp` are cloud-only and report
-`operation not supported by this backend` there.
+`find-times`, `contacts`, `drive`/`sp`, `mail folders`, `mail move` and
+`--folder` are cloud-only and report `operation not supported by this backend`
+there.
+
+### Folders and moving mail
+
+```bash
+m365 mail folders --mailbox agent@contoso.com --json     # whole tree: id, path, counts, wellKnownName
+m365 mail list   --folder inbox --max 20 --json          # well-known name
+m365 mail search "Rechnung" --folder "Inbox/Projekte/2026" --json   # display path (first segment may be a well-known name)
+m365 mail move <message-id> --to "Inbox/Projekte/2026" --json       # → {"moved":true,"id":"<NEW id>","previousId":…}
+m365 mail move <message-id> --to deleteditems --json                # "delete" = into Deleted Items
+```
+
+`--folder`/`--to` take a well-known name (`inbox`, `sentitems`, `drafts`,
+`deleteditems`, `archive`, `junkemail`), a display path, or a folder id. An
+ambiguous path fails and lists the candidate ids. Without `--folder`, `list`
+and `search` stay mailbox-wide as before. A move gives the message a **new id**.
+
+There is **no delete command** — no `DELETE` on messages and no
+`permanentDelete` anywhere in the code (a test enforces both). Recoverable
+items (`recoverableitems*`) and `searchfolders` are refused as move targets.
+Moving needs `Mail.ReadWrite`; Microsoft has no smaller role for it, and
+`Mail.ReadWrite` would technically allow deleting, so this CLI is the lock.
 
 ### Composing mail safely
 
@@ -195,7 +218,8 @@ for usage, payload, and the reliability contract.
 `m365`'s allowlists are defense-in-depth **on top of** the access you grant in
 Azure (RBAC for Applications for mailboxes, `Sites.Selected` for sites). Even if
 those grants were too broad, `m365` refuses any mailbox or site not in your
-config. Secrets (the certificate) live on disk at `cert_path` and are never
+config. Mail is never deleted: `m365` has no delete verb for messages, only
+`mail move` (to `deleteditems` at most). Secrets (the certificate) live on disk at `cert_path` and are never
 passed on the command line; the token cache is written `600`.
 
 ## Not in scope

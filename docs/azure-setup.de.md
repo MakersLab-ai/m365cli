@@ -121,6 +121,12 @@ New-ManagementRoleAssignment -App <enterprise-app-object-id> -Role "Application 
 
 > `Application Mail.ReadWrite` umfasst **kein** Senden — `Application Mail.Send`
 > ist separat. (`Application Mail Full Access` bündelt beides.)
+>
+> `m365 mail move` (Mails in Ordner einsortieren, „löschen“ = nach Gelöschte
+> Elemente verschieben) braucht `Application Mail.ReadWrite`, eine kleinere
+> Rolle gibt es dafür nicht. Auf Microsoft-Seite erlaubt `Mail.ReadWrite`
+> technisch auch das Löschen. Die Einschränkung „nur verschieben, nie löschen“
+> setzt `m365` selbst durch: Das CLI hat keine Löschfunktion für Mails.
 
 **d) Scope verifizieren.** Dieser Befehl umgeht den Berechtigungs-Cache:
 
@@ -264,7 +270,7 @@ erlaubtes Postfach bestätigt die komplette Kette.
 
 | Bereich | Graph-Berechtigung | Vergabe / Eingrenzung |
 | --- | --- | --- |
-| Mail lesen/schreiben | `Mail.ReadWrite` | RBAC-Rolle `Application Mail.ReadWrite`, eingegrenzt |
+| Mail lesen/schreiben (inkl. `mail move`) | `Mail.ReadWrite` | RBAC-Rolle `Application Mail.ReadWrite`, eingegrenzt |
 | Mail senden | `Mail.Send` | RBAC-Rolle `Application Mail.Send`, eingegrenzt |
 | Kalender | `Calendars.ReadWrite` | RBAC-Rolle `Application Calendars.ReadWrite`, eingegrenzt |
 | Kontakte | `Contacts.ReadWrite` | RBAC-Rolle `Application Contacts.ReadWrite`, eingegrenzt |

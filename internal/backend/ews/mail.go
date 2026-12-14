@@ -12,6 +12,9 @@ import (
 type mailSvc struct{ c *ews.Client }
 
 func (m mailSvc) List(ctx context.Context, mailbox string, opts backend.ListOpts) ([]byte, error) {
+	if opts.Folder != "" {
+		return nil, errFolderUnsupported
+	}
 	items, err := m.c.FindInbox(ctx, mailbox, opts.Max)
 	if err != nil {
 		return nil, err
@@ -28,6 +31,9 @@ func (m mailSvc) Read(ctx context.Context, mailbox, id string) ([]byte, error) {
 }
 
 func (m mailSvc) Search(ctx context.Context, mailbox string, opts backend.SearchOpts) ([]byte, error) {
+	if opts.Folder != "" {
+		return nil, errFolderUnsupported
+	}
 	items, err := m.c.Search(ctx, mailbox, opts.Query, opts.Max)
 	if err != nil {
 		return nil, err
@@ -136,4 +142,18 @@ func (m mailSvc) GetAttachment(ctx context.Context, mailbox, msgID, attID string
 // it unchanged. The cursor encodes the EWS SyncState.
 func (m mailSvc) MailboxDelta(ctx context.Context, mailbox, urlOrCursor string) ([]byte, error) {
 	return mailboxDelta(ctx, m.c, mailbox, urlOrCursor)
+}
+
+// errFolderUnsupported refuses --folder on EWS instead of silently listing the
+// inbox / the whole mailbox, which would look like a folder result but is not.
+var errFolderUnsupported = fmt.Errorf("--folder: %w (EWS backend)", backend.ErrUnsupported)
+
+// Folders and Move are Graph-only for now. EWS move is not built without a
+// separate decision (see docs/ews-setup.md).
+func (m mailSvc) Folders(context.Context, string) ([]byte, error) {
+	return nil, backend.ErrUnsupported
+}
+
+func (m mailSvc) Move(context.Context, string, string, string) (backend.MoveResult, error) {
+	return backend.MoveResult{}, backend.ErrUnsupported
 }
