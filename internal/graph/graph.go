@@ -187,6 +187,13 @@ func (c *Client) MailboxDelta(ctx context.Context, mailbox, urlOrSuffix string) 
 	return c.MailboxDeltaPage(ctx, mailbox, urlOrSuffix, 0)
 }
 
+// GetPageForMailbox GETs one page of a mailbox-scoped collection: either the
+// initial suffix or an absolute @odata.nextLink from the previous page. A
+// nextLink gets the same checks as a delta link (Graph host, same mailbox).
+func (c *Client) GetPageForMailbox(ctx context.Context, mailbox, urlOrSuffix string) ([]byte, error) {
+	return c.MailboxDeltaPage(ctx, mailbox, urlOrSuffix, 0)
+}
+
 // MailboxDeltaPage is MailboxDelta with a page-size hint: maxPageSize > 0 sends
 // "Prefer: odata.maxpagesize=<n>" (documented for message delta; Graph may
 // return fewer). The same allowlist and link checks apply.
@@ -200,11 +207,11 @@ func (c *Client) MailboxDeltaPage(ctx context.Context, mailbox, urlOrSuffix stri
 	}
 	if isAbsoluteURL(urlOrSuffix) {
 		if !c.isGraphHost(urlOrSuffix) {
-			return nil, fmt.Errorf("delta url is not on the Microsoft Graph host")
+			return nil, fmt.Errorf("paging/delta url is not on the Microsoft Graph host")
 		}
 		if !strings.Contains(urlOrSuffix, "/users/"+url.PathEscape(mailbox)+"/") &&
 			!strings.Contains(urlOrSuffix, "/users/"+mailbox+"/") {
-			return nil, fmt.Errorf("delta url does not belong to mailbox %q", mailbox)
+			return nil, fmt.Errorf("paging/delta url does not belong to mailbox %q", mailbox)
 		}
 		return c.doRawHeaders(ctx, http.MethodGet, urlOrSuffix, "", nil, hdr)
 	}

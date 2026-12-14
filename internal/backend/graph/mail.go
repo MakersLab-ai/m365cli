@@ -14,7 +14,11 @@ import (
 type mailSvc struct{ c *graph.Client }
 
 func (m mailSvc) List(ctx context.Context, mailbox string, opts backend.ListOpts) ([]byte, error) {
-	suffix := fmt.Sprintf("messages?$top=%d&$select=id,subject,from,receivedDateTime,isRead", opts.Max)
+	base, err := m.messagesBase(ctx, mailbox, opts.Folder)
+	if err != nil {
+		return nil, err
+	}
+	suffix := fmt.Sprintf("%s?$top=%d&$select=id,subject,from,receivedDateTime,isRead", base, opts.Max)
 	return unwrapValue(m.c.GetForMailbox(ctx, mailbox, suffix))
 }
 
@@ -26,8 +30,12 @@ func (m mailSvc) Read(ctx context.Context, mailbox, id string) ([]byte, error) {
 
 func (m mailSvc) Search(ctx context.Context, mailbox string, opts backend.SearchOpts) ([]byte, error) {
 	// Graph $search requires the value to be a quoted string.
+	base, err := m.messagesBase(ctx, mailbox, opts.Folder)
+	if err != nil {
+		return nil, err
+	}
 	q := url.QueryEscape(`"` + opts.Query + `"`)
-	suffix := fmt.Sprintf("messages?$search=%s&$top=%d&$select=id,subject,from,receivedDateTime,isRead", q, opts.Max)
+	suffix := fmt.Sprintf("%s?$search=%s&$top=%d&$select=id,subject,from,receivedDateTime,isRead", base, q, opts.Max)
 	return unwrapValue(m.c.GetForMailbox(ctx, mailbox, suffix))
 }
 

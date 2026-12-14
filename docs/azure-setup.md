@@ -113,6 +113,13 @@ New-ManagementRoleAssignment -App <enterprise-app-object-id> -Role "Application 
 
 > `Application Mail.ReadWrite` does **not** include sending — `Application
 > Mail.Send` is separate. (`Application Mail Full Access` bundles both.)
+>
+> `m365 mail move` (sort mail into folders, "delete" = move to Deleted Items)
+> needs `Application Mail.ReadWrite`; there is no smaller role for it. Reading
+> the folder tree alone would work with `Mail.ReadBasic.All`/`Mail.Read`.
+> Note that on Microsoft's side `Mail.ReadWrite` also permits deleting mail —
+> the restriction to "move only, never delete" is enforced by `m365` itself,
+> which has no delete operation for messages.
 
 **d) Verify the scope.** This bypasses the permission cache:
 
@@ -249,7 +256,7 @@ confirms the full chain.
 
 | Domain | Graph permission | How it is granted/scoped |
 | --- | --- | --- |
-| Mail read/write | `Mail.ReadWrite` | RBAC role `Application Mail.ReadWrite`, scoped |
+| Mail read/write (incl. `mail move`) | `Mail.ReadWrite` | RBAC role `Application Mail.ReadWrite`, scoped |
 | Mail send | `Mail.Send` | RBAC role `Application Mail.Send`, scoped |
 | Calendar | `Calendars.ReadWrite` | RBAC role `Application Calendars.ReadWrite`, scoped |
 | Contacts | `Contacts.ReadWrite` | RBAC role `Application Contacts.ReadWrite`, scoped |

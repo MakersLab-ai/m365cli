@@ -59,6 +59,11 @@ stderr — read stdout for results.
   paragraphs. If you *do* write HTML into the body file, pass `--html`; a body
   that starts with a tag is recognised without the flag too, but say it
   explicitly rather than relying on that.
+- **Mail is never deleted.** There is no delete command for mail and you must
+  not build one. "Delete" / "in den Papierkorb" means
+  `m365 mail move <id> --to deleteditems`. **Move and sort mail only through
+  `m365 mail move`** — never with your own script or a direct Graph/EWS call. If
+  `m365` cannot do what is asked, say so instead of finding another way.
 - `calendar delete` and similar mutations are irreversible — only run them when
   the user asked for that exact change.
 - Run `m365 doctor` first if anything is misconfigured; it explains what's wrong
@@ -93,6 +98,15 @@ m365 mail read <message-id> --json
 m365 mail search 'quarterly report' --json
 m365 mail attachments <message-id> --json
 
+# Folders: the whole tree with path, id, counts and wellKnownName.
+m365 mail folders --json
+# List/search ONE folder — well-known name (inbox, sentitems, drafts,
+# deleteditems, archive, junkemail), display path, or folder id. A path's first
+# segment may be a well-known name. Ambiguous path → error listing the ids.
+# Without --folder the whole mailbox is listed/searched (as before).
+m365 mail list --folder inbox --max 20 --json
+m365 mail search 'Rechnung' --folder 'Inbox/Projekte/2026' --json
+
 m365 calendar list --start 2026-06-10T00:00:00 --end 2026-06-11T00:00:00 --json
 m365 calendar get <event-id> --json
 m365 calendar freebusy --schedule a@contoso.com --schedule b@contoso.com \
@@ -110,6 +124,14 @@ Before any write, confirm the mailbox/site, the target id, and the exact change.
 Bodies come from a file.
 
 ```bash
+# Move a message into a folder (well-known name, path or folder id). The
+# message gets a NEW id — use the returned "id" for anything afterwards.
+m365 mail move <message-id> --to 'Inbox/Projekte/2026' --json
+# → {"moved":true,"id":"<new id>","previousId":"<old id>",…}
+# "Delete" = move to Deleted Items. Nothing else deletes mail:
+m365 mail move <message-id> --to deleteditems --json
+# Graph backend only. recoverableitems* and searchfolders are refused.
+
 # Send — becomes a draft automatically if a recipient is outside send_allow:
 m365 mail send --mailbox agent@contoso.com \
   --to person@contoso.com --subject "Update" --body-file ./body.txt --json

@@ -22,6 +22,11 @@ Graph cloud API. Select it with `backend = "ews"` in `config.toml`.
 | Mailbox scoping | RBAC for Applications | **ExchangeImpersonation** (service account impersonates each mailbox) |
 | Reachability | `graph.microsoft.com` | your EWS endpoint must be reachable (published externally **or** via VPN) |
 
+`mail folders`, `mail move` and `--folder` on `mail list`/`search` are
+Graph-only; on EWS they report `operation not supported by this backend`
+(rather than silently listing the inbox). EWS move will not be added without a
+separate decision.
+
 The `allowed_mailboxes` allowlist is enforced exactly as on the cloud path — an
 out-of-scope mailbox is refused before any network call.
 

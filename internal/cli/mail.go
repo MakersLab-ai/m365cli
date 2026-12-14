@@ -25,6 +25,7 @@ func newMailCmd() *cobra.Command {
 		newMailListCmd(), newMailReadCmd(), newMailSearchCmd(),
 		newMailSendCmd(), newMailDraftCmd(), newMailReplyCmd(),
 		newMailAttachmentsCmd(), newMailGetAttachmentCmd(), newMailWatchCmd(),
+		newMailFoldersCmd(), newMailMoveCmd(),
 	)
 	return mail
 }
@@ -56,7 +57,7 @@ func emitData(body []byte) error {
 }
 
 func newMailListCmd() *cobra.Command {
-	var mailbox string
+	var mailbox, folder string
 	var max int
 	cmd := &cobra.Command{
 		Use:   "list",
@@ -66,7 +67,7 @@ func newMailListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			data, err := client.Mail().List(cmd.Context(), mbx, backend.ListOpts{Max: max})
+			data, err := client.Mail().List(cmd.Context(), mbx, backend.ListOpts{Max: max, Folder: folder})
 			if err != nil {
 				return err
 			}
@@ -75,6 +76,7 @@ func newMailListCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&mailbox, "mailbox", "", "mailbox to operate on (defaults to default_mailbox)")
 	cmd.Flags().IntVar(&max, "max", 25, "maximum number of messages to return")
+	addFolderFlag(cmd, &folder)
 	return cmd
 }
 
@@ -101,7 +103,7 @@ func newMailReadCmd() *cobra.Command {
 }
 
 func newMailSearchCmd() *cobra.Command {
-	var mailbox string
+	var mailbox, folder string
 	var max int
 	cmd := &cobra.Command{
 		Use:   "search <query>",
@@ -112,7 +114,7 @@ func newMailSearchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			data, err := client.Mail().Search(cmd.Context(), mbx, backend.SearchOpts{Query: args[0], Max: max})
+			data, err := client.Mail().Search(cmd.Context(), mbx, backend.SearchOpts{Query: args[0], Max: max, Folder: folder})
 			if err != nil {
 				return err
 			}
@@ -121,6 +123,7 @@ func newMailSearchCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&mailbox, "mailbox", "", "mailbox to operate on (defaults to default_mailbox)")
 	cmd.Flags().IntVar(&max, "max", 25, "maximum number of results")
+	addFolderFlag(cmd, &folder)
 	return cmd
 }
 

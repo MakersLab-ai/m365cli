@@ -43,14 +43,26 @@ type Backend interface {
 }
 
 // ListOpts bounds a simple listing (messages, contacts).
+// Folder (mail only) narrows the listing to one mail folder: a well-known
+// name, a display path or a folder id. Empty keeps the mailbox-wide listing.
 type ListOpts struct {
-	Max int
+	Max    int
+	Folder string
 }
 
 // SearchOpts bounds a full-text search.
+// Folder works as in ListOpts.
 type SearchOpts struct {
-	Query string
-	Max   int
+	Query  string
+	Max    int
+	Folder string
+}
+
+// MoveResult is the moved message as it exists after the move. A move creates
+// a new item, so ID differs from the id the caller passed in.
+type MoveResult struct {
+	ID             string
+	ParentFolderID string
 }
 
 // MailService covers every `m365 mail` operation. Read methods return the
@@ -96,6 +108,15 @@ type MailService interface {
 	// deltaLink/cursor). Its signature matches watch.GraphDelta so MailService
 	// satisfies the watch port directly.
 	MailboxDelta(ctx context.Context, mailbox, urlOrCursor string) ([]byte, error)
+
+	// Folders returns the visible folder tree (all levels, hidden folders left
+	// out) as a JSON array of mail.Folder.
+	Folders(ctx context.Context, mailbox string) ([]byte, error)
+	// Move moves a message into dest (well-known name, display path or folder
+	// id). Recoverable items and search folders are refused. There is
+	// deliberately no delete operation on this interface: "delete" means
+	// Move(..., "deleteditems").
+	Move(ctx context.Context, mailbox, id, dest string) (MoveResult, error)
 }
 
 // CalListOpts selects either a plain event list or a calendarView time window.

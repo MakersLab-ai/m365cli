@@ -26,7 +26,7 @@ output for terminals, scripts, CI, and coding agents. Made by
 | Domain | Verbs | Scope |
 | --- | --- | --- |
 | `doctor` | (`--live`) | config + certificate + token health |
-| `mail` | list, read, search, send, draft, reply, attachments, get-attachment, watch poll | `allowed_mailboxes` |
+| `mail` | list, read, search (both with `--folder`), send, draft, reply, attachments, get-attachment, folders, move (no delete), watch poll | `allowed_mailboxes` |
 | `calendar` | list, get, create, update, delete, freebusy, find-times | `allowed_mailboxes` |
 | `contacts` | list, get, add | `allowed_mailboxes` |
 | `drive` | ls, search, get, download, upload | `allowed_mailboxes` (OneDrive) |
