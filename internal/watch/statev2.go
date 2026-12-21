@@ -92,6 +92,13 @@ type StateV2 struct {
 	ErrorCount  int       `json:"error_count,omitempty"`
 	LastErrorAt time.Time `json:"last_error_at,omitzero"`
 
+	// BackoffUntil / ConsecutiveFailures: the circuit breaker (EWS). No request
+	// goes to the mailbox before BackoffUntil; ConsecutiveFailures counts
+	// transient failures since the last fully successful poll. Both are omitted
+	// while zero, so v0.3/v0.4 readers see the same file as before.
+	BackoffUntil        time.Time `json:"backoff_until,omitzero"`
+	ConsecutiveFailures int       `json:"consecutive_failures,omitempty"`
+
 	// StuckLink (hash), StuckSince and StuckCount track consecutive
 	// non-transient 4xx answers on the same stored link. After stuckMinFailures
 	// failures spanning at least stuckWindow the cursor is treated as lost.

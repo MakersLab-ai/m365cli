@@ -54,8 +54,9 @@ type soapFault struct {
 	FaultCode   string `xml:"faultcode"`
 	FaultString string `xml:"faultstring"`
 	Detail      struct {
-		ResponseCode string `xml:"ResponseCode"`
-		Message      string `xml:"Message"`
+		ResponseCode string     `xml:"ResponseCode"`
+		Message      string     `xml:"Message"`
+		MessageXML   messageXML `xml:"MessageXml"`
 	} `xml:"detail"`
 }
 
@@ -185,7 +186,7 @@ func itemsFromFind(env *envelope) ([]Item, error) {
 	}
 	rm := env.Body.FindItemResponse.Messages[0]
 	if rm.ResponseClass != "Success" {
-		return nil, fmt.Errorf("ews FindItem %s: %s", rm.ResponseCode, rm.MessageText)
+		return nil, respErr("FindItem", rm.ResponseCode, rm.MessageText, messageXML{})
 	}
 	items := make([]Item, 0, len(rm.Items))
 	for _, x := range rm.Items {
@@ -208,10 +209,10 @@ func (c *Client) GetMessage(ctx context.Context, mailbox, id string) (Item, erro
 	}
 	rm := env.Body.GetItemResponse.Messages[0]
 	if rm.ResponseClass != "Success" {
-		return Item{}, fmt.Errorf("ews GetItem %s: %s", rm.ResponseCode, rm.MessageText)
+		return Item{}, respErr("GetItem", rm.ResponseCode, rm.MessageText, messageXML{})
 	}
 	if len(rm.Items) == 0 {
-		return Item{}, fmt.Errorf("ews: message %q not found", id)
+		return Item{}, &Error{Op: "GetItem", Code: "ErrorItemNotFound", msg: fmt.Sprintf("ews: message %q not found", id)}
 	}
 	return rm.Items[0].toItem(), nil
 }
@@ -265,6 +266,7 @@ func getItemEnvelope(mailbox, id string) []byte {
 		`<t:FieldURI FieldURI="item:DateTimeReceived"/>`+
 		`<t:FieldURI FieldURI="message:IsRead"/>`+
 		`<t:FieldURI FieldURI="item:Body"/>`+
+		`<t:FieldURI FieldURI="item:ConversationId"/>`+
 		`</t:AdditionalProperties></m:ItemShape>`+
 		`<m:ItemIds><t:ItemId Id="%s"/></m:ItemIds>`+
 		`</m:GetItem></soap:Body></soap:Envelope>`, esc(id))

@@ -1,0 +1,688 @@
+package ewsbackend_test
+
+// End-to-end tests of the v2 watch engine on the EWS backend against a fake
+// Exchange (httptest) with fault injection: ErrorServerBusy as HTTP 500 fault
+// and as HTTP 200 inner response code, HTTP 503, slow responses, and mail
+// bodies containing U+0001 (raw and as &#x1;).
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	ewsbackend "github.com/MakersLab-ai/m365cli/internal/backend/ews"
+	"github.com/MakersLab-ai/m365cli/internal/config"
+	"github.com/MakersLab-ai/m365cli/internal/ews"
+	"github.com/MakersLab-ai/m365cli/internal/watch"
+)
+
+type fakeMail struct {
+	id       string
+	received time.Time
+	body     string // inserted into the XML verbatim
+	raw      string // if set: the whole GetItem response body (unparsable mail)
+}
+
+type fakeReq struct {
+	op   string // SyncFolderItems, GetItem, FindItem
+	body string
+}
+
+// fakeEWS is a minimal Exchange: an append-only inbox whose SyncState is the
+// number of items already synced.
+type fakeEWS struct {
+	srv *httptest.Server
+	mu  sync.Mutex
+	// inbox in arrival order
+	inbox []*fakeMail
+	reqs  []fakeReq
+	// faults are applied to the next requests, one each: "busy-fault:<ms>",
+	// "busy-inner:<ms>", "503", "slow".
+	faults []string
+	slow   time.Duration
+}
+
+const (
+	soapHead = `<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>`
+	soapTail = `</s:Body></s:Envelope>`
+	nsMT     = `xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"`
+)
+
+var (
+	reOp        = regexp.MustCompile(`<m:(SyncFolderItems|GetItem|FindItem)[ >]`)
+	reSyncState = regexp.MustCompile(`<m:SyncState>ss-(\d+)</m:SyncState>`)
+	reMax       = regexp.MustCompile(`<m:MaxChangesReturned>(\d+)</m:MaxChangesReturned>`)
+	reItemID    = regexp.MustCompile(`<t:ItemId Id="([^"]+)"`)
+	reFindMax   = regexp.MustCompile(`MaxEntriesReturned="(\d+)"`)
+)
+
+func newFakeEWS(t *testing.T) *fakeEWS {
+	f := &fakeEWS{}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeEWS) add(id string, received time.Time, body string) *fakeMail {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := &fakeMail{id: id, received: received, body: body}
+	f.inbox = append(f.inbox, m)
+	return m
+}
+
+func (f *fakeEWS) inject(faults ...string) {
+	f.mu.Lock()
+	f.faults = append(f.faults, faults...)
+	f.mu.Unlock()
+}
+
+func (f *fakeEWS) requests() []fakeReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeReq(nil), f.reqs...)
+}
+
+func (f *fakeEWS) count(op string) int {
+	n := 0
+	for _, r := range f.requests() {
+		if op == "" || r.op == op {
+			n++
+		}
+	}
+	return n
+}
+
+func busyFault(ms int) string {
+	return soapHead + `<s:Fault><faultcode xmlns:a="http://schemas.microsoft.com/exchange/services/2006/types">a:ErrorServerBusy</faultcode>` +
+		`<faultstring xml:lang="en-US">The server cannot service this request right now. Try again later.</faultstring>` +
+		`<detail><e:ResponseCode xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">ErrorServerBusy</e:ResponseCode>` +
+		`<e:Message xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">The server cannot service this request right now. Try again later.</e:Message>` +
+		`<t:MessageXml xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><t:Value Name="BackOffMilliseconds">` +
+		strconv.Itoa(ms) + `</t:Value></t:MessageXml></detail></s:Fault>` + soapTail
+}
+
+func busyInner(op string, ms int) string {
+	return soapHead + `<m:` + op + `Response ` + nsMT + `><m:ResponseMessages><m:` + op + `ResponseMessage ResponseClass="Error">` +
+		`<m:MessageText>The server cannot service this request right now. Try again later.</m:MessageText>` +
+		`<m:ResponseCode>ErrorServerBusy</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>` +
+		`<m:MessageXml><t:Value Name="BackOffMilliseconds">` + strconv.Itoa(ms) + `</t:Value></m:MessageXml>` +
+		`</m:` + op + `ResponseMessage></m:ResponseMessages></m:` + op + `Response>` + soapTail
+}
+
+func (f *fakeEWS) serve(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	body := string(b)
+	op := ""
+	if m := reOp.FindStringSubmatch(body); m != nil {
+		op = m[1]
+	}
+	f.mu.Lock()
+	f.reqs = append(f.reqs, fakeReq{op: op, body: body})
+	var fault string
+	if len(f.faults) > 0 {
+		fault, f.faults = f.faults[0], f.faults[1:]
+	}
+	slow := f.slow
+	f.mu.Unlock()
+
+	switch {
+	case strings.HasPrefix(fault, "busy-fault:"):
+		ms, _ := strconv.Atoi(strings.TrimPrefix(fault, "busy-fault:"))
+		w.WriteHeader(500)
+		_, _ = io.WriteString(w, busyFault(ms))
+		return
+	case strings.HasPrefix(fault, "busy-inner:"):
+		ms, _ := strconv.Atoi(strings.TrimPrefix(fault, "busy-inner:"))
+		_, _ = io.WriteString(w, busyInner(op, ms))
+		return
+	case fault == "503":
+		w.WriteHeader(503)
+		_, _ = io.WriteString(w, "<html>Service Unavailable</html>")
+		return
+	case fault == "slow":
+		time.Sleep(slow)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch op {
+	case "SyncFolderItems":
+		from := 0
+		if m := reSyncState.FindStringSubmatch(body); m != nil {
+			from, _ = strconv.Atoi(m[1])
+		}
+		max, _ := strconv.Atoi(reMax.FindStringSubmatch(body)[1])
+		to := min(from+max, len(f.inbox))
+		var changes strings.Builder
+		for _, m := range f.inbox[from:to] {
+			fmt.Fprintf(&changes, `<t:Create><t:Message><t:ItemId Id="%s" ChangeKey="ck"/></t:Message></t:Create>`, m.id)
+		}
+		// Read-flag changes and updates are not new mail and must be ignored.
+		changes.WriteString(`<t:ReadFlagChange><t:ItemId Id="read-flag-only" ChangeKey="ck"/><t:IsRead>true</t:IsRead></t:ReadFlagChange>`)
+		fmt.Fprintf(w, soapHead+`<m:SyncFolderItemsResponse `+nsMT+`><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success">`+
+			`<m:ResponseCode>NoError</m:ResponseCode><m:SyncState>ss-%d</m:SyncState><m:IncludesLastItemInRange>%t</m:IncludesLastItemInRange>`+
+			`<m:Changes>%s</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>`+soapTail,
+			to, to == len(f.inbox), changes.String())
+	case "GetItem":
+		id := reItemID.FindStringSubmatch(body)[1]
+		var m *fakeMail
+		for _, x := range f.inbox {
+			if x.id == id {
+				m = x
+			}
+		}
+		if m == nil {
+			fmt.Fprint(w, soapHead+`<m:GetItemResponse `+nsMT+`><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Error">`+
+				`<m:MessageText>The specified object was not found in the store.</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode>`+
+				`</m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>`+soapTail)
+			return
+		}
+		if m.raw != "" {
+			_, _ = io.WriteString(w, m.raw)
+			return
+		}
+		fmt.Fprintf(w, soapHead+`<m:GetItemResponse `+nsMT+`><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success">`+
+			`<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="%s" ChangeKey="ck"/>`+
+			`<t:Subject>Subject %s</t:Subject><t:Body BodyType="Text">%s</t:Body>`+
+			`<t:DateTimeReceived>%s</t:DateTimeReceived>`+
+			`<t:ToRecipients><t:Mailbox><t:Name>Agent</t:Name><t:EmailAddress>agent@example.com</t:EmailAddress></t:Mailbox></t:ToRecipients>`+
+			`<t:From><t:Mailbox><t:Name>Jane</t:Name><t:EmailAddress>jane@contoso.com</t:EmailAddress></t:Mailbox></t:From>`+
+			`<t:IsRead>false</t:IsRead><t:ConversationId Id="conv-%s"/></t:Message></m:Items>`+
+			`</m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>`+soapTail,
+			m.id, m.id, m.body, m.received.UTC().Format(time.RFC3339), m.id)
+	case "FindItem":
+		max, _ := strconv.Atoi(reFindMax.FindStringSubmatch(body)[1])
+		var items strings.Builder
+		for i := len(f.inbox) - 1; i >= 0 && len(f.inbox)-i <= max; i-- { // newest first
+			m := f.inbox[i]
+			fmt.Fprintf(&items, `<t:Message><t:ItemId Id="%s" ChangeKey="ck"/><t:DateTimeReceived>%s</t:DateTimeReceived></t:Message>`,
+				m.id, m.received.UTC().Format(time.RFC3339))
+		}
+		fmt.Fprintf(w, soapHead+`<m:FindItemResponse `+nsMT+`><m:ResponseMessages><m:FindItemResponseMessage ResponseClass="Success">`+
+			`<m:ResponseCode>NoError</m:ResponseCode><m:RootFolder IncludesLastItemInRange="true"><t:Items>%s</t:Items></m:RootFolder>`+
+			`</m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>`+soapTail, items.String())
+	default:
+		w.WriteHeader(400)
+	}
+}
+
+// hookSink is the downstream webhook.
+type hookSink struct {
+	srv   *httptest.Server
+	mu    sync.Mutex
+	posts []string
+}
+
+func newHookSink(t *testing.T) *hookSink {
+	h := &hookSink{}
+	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		h.mu.Lock()
+		h.posts = append(h.posts, string(b))
+		h.mu.Unlock()
+	}))
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func (h *hookSink) all() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.posts...)
+}
+
+// ewsHarness wires the v2 engine to the fake EWS with a controllable clock and
+// the production EWS options (see cli.ewsEngineOptions).
+type ewsHarness struct {
+	t      *testing.T
+	ews    *fakeEWS
+	hook   *hookSink
+	dir    string
+	log    *bytes.Buffer
+	now    time.Time
+	opts   watch.EngineOptions
+	client *ews.Client
+	eng    *watch.Engine
+}
+
+const wmbx = "agent@example.com"
+
+func newEWSHarness(t *testing.T) *ewsHarness {
+	h := &ewsHarness{
+		t: t, ews: newFakeEWS(t), hook: newHookSink(t), dir: t.TempDir(), log: &bytes.Buffer{},
+		now: time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC),
+		opts: watch.EngineOptions{
+			Folder: "inbox", MaxBytes: 20000,
+			PageSize: 100, MaxPagesPoll: 10, // production EWS defaults
+			Breaker: true, BackoffBase: 30 * time.Second, YieldWindow: 60 * time.Second,
+		},
+	}
+	cfg := &config.Config{EWSURL: h.ews.srv.URL, EWSUser: "DOM\\svc", AllowedMailboxes: []string{wmbx}}
+	h.client = ews.New(cfg, "secret")
+	hc := h.ews.srv.Client()
+	hc.Timeout = 2 * time.Second
+	h.client.SetHTTPClient(hc)
+	h.client.URL = h.ews.srv.URL
+	h.restart()
+	return h
+}
+
+// restart builds a fresh Engine on the same state dir (a process restart).
+func (h *ewsHarness) restart() {
+	if h.eng != nil {
+		h.eng.Close()
+	}
+	logger := watch.NewLogger(h.log)
+	logger.Now = func() time.Time { return h.now }
+	h.eng = &watch.Engine{
+		Graph: ewsbackend.NewWatchReader(h.client), Hook: watch.NewHookClient(h.hook.srv.URL, "hook-token"),
+		Store: watch.NewV2Store(h.dir), Opts: h.opts, Log: logger,
+		Now: func() time.Time { return h.now }, Rand: func() float64 { return 0 },
+	}
+}
+
+func (h *ewsHarness) poll() error { return h.eng.Poll(context.Background(), wmbx) }
+
+func (h *ewsHarness) mustPoll() {
+	h.t.Helper()
+	if err := h.poll(); err != nil {
+		h.t.Fatalf("poll: %v\nlog:\n%s", err, h.log)
+	}
+}
+
+func (h *ewsHarness) advance(d time.Duration) { h.now = h.now.Add(d) }
+
+func (h *ewsHarness) statePath() string {
+	return watch.NewV2Store(h.dir).Path(wmbx, "inbox")
+}
+
+func (h *ewsHarness) state() watch.StateV2 {
+	h.t.Helper()
+	st, status, _, err := watch.NewV2Store(h.dir).Load(wmbx, "inbox")
+	if err != nil || status != watch.LoadOK {
+		h.t.Fatalf("load v2: status=%v err=%v", status, err)
+	}
+	return st
+}
+
+// rawState returns the state file as a generic JSON map (what a monitor sees).
+func (h *ewsHarness) rawState() map[string]any {
+	h.t.Helper()
+	b, err := os.ReadFile(h.statePath())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		h.t.Fatal(err)
+	}
+	return m
+}
+
+func (h *ewsHarness) seed(n int) {
+	for i := 0; i < n; i++ {
+		h.ews.add(fmt.Sprintf("old-%05d", i), h.now.Add(-time.Duration(n-i)*time.Minute), "old body")
+	}
+}
+
+// primed returns a harness whose prime (and first-run catch-up) is complete.
+func primed(t *testing.T, n int) *ewsHarness {
+	h := newEWSHarness(t)
+	h.seed(n)
+	h.mustPoll()
+	if st := h.state(); st.Priming {
+		t.Fatalf("prime of %d not complete after one poll", n)
+	}
+	h.ews.mu.Lock()
+	h.ews.reqs = nil
+	h.ews.mu.Unlock()
+	return h
+}
+
+func TestEWSPrimeIsIDsOnlyWithoutBodyAndDeliversNothing(t *testing.T) {
+	h := newEWSHarness(t)
+	h.seed(450)
+	h.mustPoll()
+
+	syncs := 0
+	for _, r := range h.ews.requests() {
+		if strings.Contains(r.body, "item:Body") {
+			t.Errorf("%s asks for item:Body during the prime", r.op)
+		}
+		if r.op != "SyncFolderItems" {
+			continue
+		}
+		syncs++
+		if !strings.Contains(r.body, "<t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>") || strings.Contains(r.body, "AdditionalProperties") {
+			t.Errorf("sync request is not IdOnly without properties: %s", r.body)
+		}
+		if !strings.Contains(r.body, "<m:MaxChangesReturned>100</m:MaxChangesReturned>") {
+			t.Errorf("sync page size is not 100: %s", r.body)
+		}
+	}
+	if syncs != 5 {
+		t.Errorf("450 ids at 100/page = 5 sync pages, got %d", syncs)
+	}
+	if n := h.ews.count("GetItem"); n != 0 {
+		t.Errorf("prime must not fetch messages, got %d GetItem", n)
+	}
+	if n := len(h.hook.all()); n != 0 {
+		t.Errorf("prime must not POST, got %d", n)
+	}
+	st := h.state()
+	if st.Priming || st.DeltaLink != "ss-450" || st.LastSuccessAt.IsZero() {
+		t.Errorf("after prime: priming=%v delta=%q last_success=%v", st.Priming, st.DeltaLink, st.LastSuccessAt)
+	}
+}
+
+func TestEWSPrimeIsBoundedPerPoll(t *testing.T) {
+	h := newEWSHarness(t)
+	h.seed(2500)
+	h.mustPoll()
+	if n := h.ews.count("SyncFolderItems"); n != 10 {
+		t.Fatalf("first poll: %d sync pages, want 10 (MaxPagesPoll)", n)
+	}
+	st := h.state()
+	if !st.Priming || st.NextLink != "ss-1000" || !st.LastSuccessAt.IsZero() {
+		t.Fatalf("after one poll: priming=%v next=%q last_success=%v", st.Priming, st.NextLink, st.LastSuccessAt)
+	}
+	h.advance(30 * time.Second)
+	h.mustPoll()
+	if n := h.ews.count("SyncFolderItems"); n != 20 {
+		t.Fatalf("second poll: %d sync pages in total, want 20", n)
+	}
+	h.advance(30 * time.Second)
+	h.mustPoll()
+	st = h.state()
+	if st.Priming || st.DeltaLink != "ss-2500" {
+		t.Fatalf("third poll should complete the prime: priming=%v delta=%q", st.Priming, st.DeltaLink)
+	}
+	if n := len(h.hook.all()); n != 0 {
+		t.Errorf("prime delivered %d messages", n)
+	}
+}
+
+func TestEWSNewMailIsFetchedAndPayloadKeepsTheContract(t *testing.T) {
+	h := primed(t, 3)
+	h.advance(30 * time.Second)
+	h.ews.add("new-1", h.now, "Hello from Jane")
+	h.mustPoll()
+
+	posts := h.hook.all()
+	if len(posts) != 1 {
+		t.Fatalf("POSTs = %d, want 1", len(posts))
+	}
+	want := `{"source":"m365","account":"agent@example.com","messages":[{"id":"new-1","threadId":"conv-new-1",` +
+		`"from":"jane@contoso.com","to":"agent@example.com","subject":"Subject new-1","date":"2026-12-21T09:00:30Z",` +
+		`"snippet":"Hello from Jane","labels":["INBOX","UNREAD"]}]}`
+	if posts[0] != want {
+		t.Errorf("payload mismatch\n got: %s\nwant: %s", posts[0], want)
+	}
+	if n := h.ews.count("GetItem"); n != 1 {
+		t.Errorf("GetItem = %d, want 1", n)
+	}
+	// The read-flag change in every sync page is not new mail.
+	for _, p := range posts {
+		if strings.Contains(p, "read-flag-only") {
+			t.Error("a ReadFlagChange was delivered as new mail")
+		}
+	}
+}
+
+func TestEWSIncludeBodyDeliversTheBody(t *testing.T) {
+	h := newEWSHarness(t)
+	h.opts.IncludeBody = true
+	h.restart()
+	h.seed(1)
+	h.mustPoll()
+	h.advance(30 * time.Second)
+	h.ews.add("new-1", h.now, "Full body text")
+	h.mustPoll()
+	posts := h.hook.all()
+	if len(posts) != 1 || !strings.Contains(posts[0], `"body":"Full body text"`) {
+		t.Fatalf("posts = %v", posts)
+	}
+}
+
+func TestEWSBusyFaultIsHonouredAcrossRestartThenOneProbe(t *testing.T) {
+	h := primed(t, 3)
+	h.advance(30 * time.Second)
+	h.ews.inject("busy-fault:120000")
+	err := h.poll()
+	if err == nil || !strings.Contains(err.Error(), "Exchange is busy (ErrorServerBusy), retry in 120 s") {
+		t.Fatalf("poll error = %v", err)
+	}
+	st := h.state()
+	if want := h.now.Add(120 * time.Second); !st.BackoffUntil.Equal(want) {
+		t.Errorf("backoff_until = %v, want server's 120 s → %v", st.BackoffUntil, want)
+	}
+	if st.ConsecutiveFailures != 1 || st.ErrorClass != "throttled" {
+		t.Errorf("consecutive_failures=%d error_class=%q", st.ConsecutiveFailures, st.ErrorClass)
+	}
+	raw := h.rawState()
+	if raw["version"] != float64(2) || raw["backoff_until"] != "2026-12-21T09:02:30Z" ||
+		raw["consecutive_failures"] != float64(1) || raw["error_class"] != "throttled" {
+		t.Errorf("state file keys: version=%v backoff_until=%v consecutive_failures=%v error_class=%v",
+			raw["version"], raw["backoff_until"], raw["consecutive_failures"], raw["error_class"])
+	}
+
+	before := h.ews.count("")
+	h.ews.add("new-1", h.now, "hi")
+	for _, d := range []time.Duration{30 * time.Second, 30 * time.Second} {
+		h.advance(d)
+		h.mustPoll()
+	}
+	h.restart() // a restarted watcher honours the persisted backoff too
+	h.advance(30 * time.Second)
+	h.mustPoll()
+	if n := h.ews.count(""); n != before {
+		t.Fatalf("%d request(s) sent before backoff_until", n-before)
+	}
+
+	h.advance(31 * time.Second) // past backoff_until
+	h.mustPoll()
+	if n := h.ews.count(""); n != before+1 {
+		t.Fatalf("after the backoff: %d request(s), want exactly 1 probe", n-before)
+	}
+	st = h.state()
+	if st.ConsecutiveFailures != 0 || !st.BackoffUntil.IsZero() {
+		t.Errorf("a successful probe must reset the breaker: %d, %v", st.ConsecutiveFailures, st.BackoffUntil)
+	}
+	raw = h.rawState()
+	if _, ok := raw["backoff_until"]; ok {
+		t.Error("backoff_until must be omitted after the reset")
+	}
+	if _, ok := raw["consecutive_failures"]; ok {
+		t.Error("consecutive_failures must be omitted after the reset")
+	}
+	if len(h.hook.all()) != 0 {
+		t.Error("the probe poll must not deliver")
+	}
+	h.advance(30 * time.Second)
+	h.mustPoll()
+	if got := h.hook.all(); len(got) != 1 || !strings.Contains(got[0], `"id":"new-1"`) {
+		t.Errorf("after the probe the next poll delivers: %v", got)
+	}
+
+	log := h.log.String()
+	if !strings.Contains(log, "watch agent@example.com: backoff entered (throttled, 1 consecutive failure(s)): no request to this mailbox before 2026-12-21T09:02:30Z (in 2m0s)") {
+		t.Errorf("missing entering line:\n%s", log)
+	}
+	if !strings.Contains(log, "m365 mail watch: agent@example.com: backoff left after 1 consecutive failure(s); requests resumed") {
+		t.Errorf("missing leaving line:\n%s", log)
+	}
+	if strings.Contains(log, h.ews.srv.URL) || strings.Contains(log, "ss-") || strings.Contains(log, "hook-token") {
+		t.Errorf("log leaks URL/cursor/token:\n%s", log)
+	}
+}
+
+func TestEWSBusyInnerOnGetItemStopsDeliveryAndBacksOff(t *testing.T) {
+	h := primed(t, 1)
+	h.advance(30 * time.Second)
+	h.ews.add("new-1", h.now, "a")
+	h.ews.add("new-2", h.now, "b")
+	h.ews.inject("", "busy-inner:45000") // sync ok, first GetItem busy (HTTP 200)
+	if err := h.poll(); err == nil {
+		t.Fatal("want the busy error")
+	}
+	if n := h.ews.count("GetItem"); n != 1 {
+		t.Errorf("GetItem = %d, want 1 (no burst after busy)", n)
+	}
+	st := h.state()
+	if st.ConsecutiveFailures != 1 || !st.BackoffUntil.Equal(h.now.Add(45*time.Second)) || st.ErrorClass != "throttled" {
+		t.Errorf("breaker: failures=%d until=%v class=%q", st.ConsecutiveFailures, st.BackoffUntil, st.ErrorClass)
+	}
+	if len(st.Pending) != 2 || st.DeltaLink != "ss-3" {
+		t.Errorf("cursor must advance with both pending: pending=%d delta=%q", len(st.Pending), st.DeltaLink)
+	}
+}
+
+func TestEWSBusyInnerOnSync(t *testing.T) {
+	h := primed(t, 1)
+	h.advance(30 * time.Second)
+	h.ews.inject("busy-inner:5000")
+	if err := h.poll(); err == nil {
+		t.Fatal("want the busy error")
+	}
+	st := h.state()
+	// The server's 5 s is shorter than the breaker's first wait (30 s).
+	if !st.BackoffUntil.Equal(h.now.Add(30*time.Second)) || st.ErrorClass != "throttled" {
+		t.Errorf("until=%v class=%q", st.BackoffUntil, st.ErrorClass)
+	}
+}
+
+func TestEWSHTTP503IsThrottledAndBacksOffExponentiallyCappedAt30m(t *testing.T) {
+	h := primed(t, 1)
+	want := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute,
+		16 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+	for i, w := range want {
+		h.advance(time.Second)
+		if st := h.state(); h.now.Before(st.BackoffUntil) {
+			h.now = st.BackoffUntil
+		}
+		before := h.ews.count("")
+		h.ews.inject("503")
+		if err := h.poll(); err == nil {
+			t.Fatalf("failure %d: want an error", i+1)
+		}
+		if n := h.ews.count("") - before; n != 1 {
+			t.Fatalf("failure %d: %d requests, want 1 probe", i+1, n)
+		}
+		st := h.state()
+		if got := st.BackoffUntil.Sub(h.now); got != w || st.ConsecutiveFailures != i+1 || st.ErrorClass != "throttled" {
+			t.Errorf("failure %d: wait %s (want %s), failures %d, class %q", i+1, got, w, st.ConsecutiveFailures, st.ErrorClass)
+		}
+	}
+}
+
+func TestEWSSlowResponseIsTransientAndBacksOff(t *testing.T) {
+	h := primed(t, 1)
+	hc := h.ews.srv.Client()
+	hc.Timeout = 50 * time.Millisecond
+	h.client.SetHTTPClient(hc)
+	h.ews.slow = 300 * time.Millisecond
+	h.ews.inject("slow")
+	h.advance(30 * time.Second)
+	if err := h.poll(); err == nil {
+		t.Fatal("want a timeout")
+	}
+	st := h.state()
+	if st.ConsecutiveFailures != 1 || st.ErrorClass != "transient" || !st.BackoffUntil.Equal(h.now.Add(30*time.Second)) {
+		t.Errorf("failures=%d class=%q until=%v", st.ConsecutiveFailures, st.ErrorClass, st.BackoffUntil)
+	}
+}
+
+func TestEWSControlCharactersInABodyDoNotBlockTheMailbox(t *testing.T) {
+	h := primed(t, 1)
+	h.advance(30 * time.Second)
+	h.ews.add("raw-ctl", h.now, "before\x01after")
+	h.ews.add("ref-ctl", h.now, "before&#x1;after")
+	h.ews.add("clean", h.now, "plain")
+	h.mustPoll()
+	posts := h.hook.all()
+	if len(posts) != 3 {
+		t.Fatalf("POSTs = %d, want 3:\n%s", len(posts), h.log)
+	}
+	for _, p := range posts[:2] {
+		if !strings.Contains(p, `"snippet":"before`+"\uFFFD"+`after"`) {
+			t.Errorf("control char not replaced by U+FFFD: %s", p)
+		}
+	}
+}
+
+func TestEWSUnreadableMailIsDroppedAndTheCursorAdvances(t *testing.T) {
+	h := primed(t, 1)
+	h.advance(30 * time.Second)
+	bad := h.ews.add("bad", h.now, "")
+	bad.raw = "<<<this is not xml"
+	h.ews.add("good", h.now, "fine")
+	if err := h.poll(); err == nil { // first attempt fails for "bad"; "good" is delivered
+		t.Fatal("want the fetch error for the unreadable mail")
+	}
+	if got := h.hook.all(); len(got) != 1 || !strings.Contains(got[0], `"id":"good"`) {
+		t.Fatalf("the good mail must not wait for the bad one: %v", got)
+	}
+	if st := h.state(); st.DeltaLink != "ss-3" || st.ConsecutiveFailures != 0 {
+		t.Fatalf("cursor/breaker: delta=%q failures=%d", st.DeltaLink, st.ConsecutiveFailures)
+	}
+	for i := 0; i < 5; i++ {
+		h.advance(5 * time.Minute)
+		_ = h.poll()
+	}
+	st := h.state()
+	if len(st.Pending) != 0 || st.DroppedByReason["fetch_400"] != 1 {
+		t.Errorf("bad mail must be dropped as fetch_400: pending=%d dropped=%v", len(st.Pending), st.DroppedByReason)
+	}
+	if st.ConsecutiveFailures != 0 || !st.BackoffUntil.IsZero() {
+		t.Error("one unreadable mail must not open the breaker")
+	}
+}
+
+func TestEWSWatcherYieldsToInteractiveUse(t *testing.T) {
+	h := primed(t, 1)
+	h.advance(30 * time.Second)
+	if err := watch.MarkInteractive(h.dir, wmbx, h.now.Add(-10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	h.mustPoll()
+	if n := h.ews.count(""); n != 0 {
+		t.Fatalf("watcher sent %d request(s) within 60 s of interactive use", n)
+	}
+	h.advance(60 * time.Second)
+	h.mustPoll()
+	if n := h.ews.count(""); n == 0 {
+		t.Fatal("watcher must poll again once the interactive window passed")
+	}
+}
+
+func TestEWSWatchReaderCatchUpFiltersBySince(t *testing.T) {
+	f := newFakeEWS(t)
+	now := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
+	f.add("older", now.Add(-2*time.Hour), "")
+	f.add("newer", now.Add(-time.Minute), "")
+	cfg := &config.Config{EWSURL: f.srv.URL, EWSUser: "DOM\\svc", AllowedMailboxes: []string{wmbx}}
+	c := ews.New(cfg, "secret")
+	c.SetHTTPClient(f.srv.Client())
+	r := ewsbackend.NewWatchReader(c)
+	got, err := r.GetForMailbox(context.Background(), wmbx,
+		"mailFolders/inbox/messages?$filter=receivedDateTime+ge+"+now.Add(-time.Hour).Format(time.RFC3339)+
+			"&$orderby=receivedDateTime+desc&$top=10&$select=id,receivedDateTime")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"value":[{"id":"newer","receivedDateTime":"2026-12-21T08:59:00Z"}]}`; string(got) != want {
+		t.Errorf("catch-up list = %s, want %s", got, want)
+	}
+}

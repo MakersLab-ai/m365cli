@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/MakersLab-ai/m365cli/internal/auth"
 	"github.com/MakersLab-ai/m365cli/internal/backend"
@@ -41,14 +42,36 @@ func newBackend(cfg *config.Config) (backend.Backend, error) {
 		}
 		return graphbackend.New(client), nil
 	case "ews":
-		password, err := loadEWSPassword(cfg.EWSPasswordFile)
+		c, err := newEWSClient(cfg)
 		if err != nil {
 			return nil, err
 		}
-		return ewsbackend.New(ews.New(cfg, password)), nil
+		// Interactive commands wait out one short ErrorServerBusy and retry once.
+		c.BusyRetryMax = interactiveBusyRetryMax
+		return ewsbackend.New(c), nil
 	default:
 		return nil, fmt.Errorf("unknown backend %q", cfg.Backend)
 	}
+}
+
+// interactiveBusyRetryMax: an interactive EWS command waits the server's
+// BackOffMilliseconds once if it is at most this long, then retries once;
+// longer backoffs fail at once with "Exchange is busy, retry in N s".
+const interactiveBusyRetryMax = 10 * time.Second
+
+// newEWSClient builds the NTLM EWS client without any busy retry (the watcher
+// uses it as is: its circuit breaker handles throttling).
+func newEWSClient(cfg *config.Config) (*ews.Client, error) {
+	password, err := loadEWSPassword(cfg.EWSPasswordFile)
+	if err != nil {
+		return nil, err
+	}
+	return ews.New(cfg, password), nil
+}
+
+// watchStateDir is where `mail watch` keeps its state (next to the config).
+func watchStateDir() string {
+	return filepath.Join(filepath.Dir(flags.configPath), "watch")
 }
 
 // loadEWSPassword reads the NTLM service-account password from a 0600 file.

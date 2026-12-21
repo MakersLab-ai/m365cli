@@ -16,7 +16,7 @@ m365 mail watch poll \
   --include-body --max-bytes 20000   # body is opt-in
 ```
 
-Tuning flags (Graph engine, defaults shown):
+Tuning flags (v2 engine, defaults shown):
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ Tuning flags (Graph engine, defaults shown):
 | `--catchup-max-age` | `48h` | If the last good state is older than this, nothing older than the prime start is caught up: the mailbox resumes "from now". |
 | `--pending-max-age` | `24h` | An undelivered message is dropped (logged) once it has waited this long. Failed attempts are not counted; only age. |
 | `--max-posts-per-poll` | `20` | Hook POSTs (one message each) per mailbox per poll; the rest waits for the next poll. Must be ≥ 1. Each POST wakes the agent for one turn, so this is also the burst of agent turns (cost, concurrency) a backlog can cause per poll; the fleet may lower it. |
-| `--max-pages-per-poll` | `500` | Delta pages per mailbox per poll (200 ids each). A larger prime continues on the next poll. |
+| `--max-pages-per-poll` | `500` (EWS: `10`) | Delta pages per mailbox per poll (Graph: 200 ids each; EWS: 100 ids each). A larger prime continues on the next poll. |
 | `--poll-deadline` | `3m` | Soft time budget per mailbox per poll for delta paging and delivery, checked between requests. A single in-flight request can overrun it by up to its own timeout (Graph and hook: 30 s), so one mailbox can hold the loop for roughly deadline + 30 s at most. |
 
 Negative durations, a negative `--catchup-max` / `--max-pages-per-poll` and a
@@ -97,7 +97,8 @@ still batches per round).
 | Backend / flags | Engine | State file |
 | --- | --- | --- |
 | Graph (default) | **v2** (this page) | `watch/<mailbox>__<folder>.v2.json` |
-| EWS, or `--include-changed` / `--include-deleted` | v1 (unchanged) | `watch/<mailbox>__<folder>.json` |
+| EWS | **v2** with the EWS additions below | `watch/<mailbox>__<folder>.v2.json` |
+| `--include-changed` / `--include-deleted` (either backend) | v1 (unchanged) | `watch/<mailbox>__<folder>.json` |
 
 The startup line names the engine: `polling [...] ... [state v2]`.
 
@@ -215,6 +216,51 @@ that model:
 - **Throttling.** On `429`/`503` the `Retry-After` header is honoured (capped
   at 10 min): the mailbox is skipped until it expires.
 
+## EWS (on-premise Exchange)
+
+Since the fix for GC 39c28a94 the EWS backend runs the same v2 engine (until
+then it ran v1: every poll asked SyncFolderItems for the whole inbox **with
+bodies**, 512 per page, up to 500 pages; Exchange answered `ErrorServerBusy`
+for days, and the agent's own `mail list` / `calendar list` failed too because
+they share the account's throttling budget). What is different on EWS:
+
+- **IdOnly sync.** The delta is `SyncFolderItems` with `BaseShape=IdOnly`, no
+  additional properties, 100 ids per page, at most 10 pages per poll
+  (`--max-pages-per-poll`). Only `Create` changes count as new mail (updates,
+  read-flag changes and deletes are ignored, like `changeType=created` on
+  Graph). The SyncState is stored as `next_link` / `delta_link`. This is
+  Microsoft's sync guidance: [mailbox synchronization and EWS](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/mailbox-synchronization-and-ews-in-exchange),
+  [synchronize items](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/how-to-synchronize-items-by-using-ews-in-exchange).
+- **Per-message fetch.** A new id is fetched with one `GetItem` (body as text,
+  needed for the snippet); the hook payload has exactly the fields of the v1
+  EWS payload, one message per POST. The catch-up list after a prime is a
+  `FindItem` (newest 10) filtered to the anchor.
+- **Circuit breaker.** A transient failure of any request (`ErrorServerBusy`
+  as HTTP 500 fault or as HTTP 200 inner response code, HTTP 429/503/5xx, a
+  timeout, a connection error) ends the poll at once and opens the breaker:
+  no request goes to that mailbox before `backoff_until`. The wait is the
+  larger of the server's `BackOffMilliseconds` ([EWS throttling](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/ews-throttling-in-exchange))
+  and the poll interval doubling per consecutive failure, minus up to 20 %
+  jitter, capped at 30 min. `backoff_until` is persisted, so a restarted
+  watcher honours it. The first poll after a backoff is a probe: one
+  SyncFolderItems request, nothing else. If it succeeds the breaker closes
+  (`consecutive_failures` and `backoff_until` are removed) and the next poll
+  runs normally.
+- **The agent's own requests come first.** Every interactive command on an
+  EWS mailbox (`mail list/read/search/send/...`, `calendar ...`) touches
+  `watch/<mailbox>.interactive`; the watcher skips its poll while that file is
+  less than 60 s old. Interactive commands ignore the watcher's breaker. On
+  `ErrorServerBusy` they wait the server's `BackOffMilliseconds` once if it is
+  at most 10 s and retry once; otherwise they fail with
+  `Exchange is busy (ErrorServerBusy), retry in N s`.
+- **One bad mail does not block the mailbox.** Characters that XML 1.0
+  forbids (e.g. U+0001 in a mail body, raw or as `&#x1;`) are replaced by
+  U+FFFD before a response is parsed. A message whose fetch still cannot be
+  read, or answers an EWS error code for that item, is treated like a Graph
+  `400`: retried, dropped as `fetch_400` after 3 attempts; the cursor has
+  already moved on. `ErrorItemNotFound` is `fetch_404`.
+- `--folder` is still always the Inbox on EWS (as with v1).
+
 ## State v2
 
 `~/.config/m365cli/watch/<mailbox>__<folder>.v2.json`, mode 600:
@@ -229,7 +275,8 @@ that model:
 | `pending` | Found but not yet delivered: id, `found_at`, attempts, per-message fetch backoff, `rejected` (hook 4xx), `bad_requests` (fetch 400) |
 | `catch_up` | Scheduled catch-up: anchor, the ids known before the prime, `found` (stale-round ids) |
 | `last_success_at`, `last_round_completed_at`, `primed_at` | In-sync time, last steady round, last prime |
-| `error_class`, `error_count`, `last_error_at` | `sync_state_lost` / `throttled` / `auth` / `transient` / `other`; reset on success |
+| `error_class`, `error_count`, `last_error_at` | `sync_state_lost` / `throttled` / `auth` / `transient` / `other`; reset on success. `throttled` = HTTP 429, and on EWS also `ErrorServerBusy` and HTTP 503 |
+| `backoff_until`, `consecutive_failures` | EWS circuit breaker: no request before `backoff_until` (RFC 3339, UTC); transient failures in a row. Omitted while zero (always on Graph), so older readers see the same file |
 | `stuck_link`, `stuck_since`, `stuck_count` | Backstop: stored link (hash) answering non-transient 4xx since when, how many polls |
 | `deliver_failures`, `deliver_not_before` | Consecutive hook failures and the queue's backoff horizon |
 | `dropped_total`, `last_dropped_at`, `last_dropped_count`, `dropped_by_reason` | Dropped mail (see Monitoring) |
@@ -248,6 +295,7 @@ failed polls (error counters, backoff). Read the JSON instead:
 | --- | --- | --- |
 | `last_success_at` | a few minutes old at most | **older than 15 min**. That is longer than a `Retry-After` backoff (≤ 10 min) and a sliced prime (one slice ≤ 3 min per poll). |
 | `error_class`, `error_count` | empty / 0 | `error_count` keeps growing; `auth` points at permissions |
+| `consecutive_failures`, `backoff_until` (EWS) | absent | `consecutive_failures` ≥ 3, or `backoff_until` in the future while `error_class` is `throttled`: Exchange throttles the service account. The watcher then waits up to 30 min between probes, so `last_success_at` can legitimately be older than 15 min |
 | `priming` | `false` | `true` for longer than ~30 min, measured from `prime_started_at` (stuck prime); `prime_restarts` > 0 means its links keep dying |
 | `len(pending)` | 0 | > 0 for long |
 | oldest `pending[].found_at` | — | older than a few minutes (hook down); the message is dropped at 24 h |
@@ -277,7 +325,7 @@ counted:
 | `expired_24h` | pending longer than `--pending-max-age` (hook down for a day) | yes |
 | `rejected` | the hook answered 4xx five times for this message | yes |
 | `pending_cap` | more than 500 undelivered; oldest dropped | yes |
-| `fetch_400` | the message fetch answered 400 three times | yes |
+| `fetch_400` | the message fetch answered 400 three times (EWS: an error code for that item, or a response that could not be read) | yes |
 | `state_reset` | undelivered mail lost when a corrupt state file was reset (1 if unknown) | yes |
 | `too_old` | received before `now - 24h` or before the floor (long stop, stalled prime, moved-in old mail); a stale round's mail beyond the catch-up cap, or all of it if that catch-up gives up | informational, by design |
 | `fetch_404` | moved or deleted before it could be delivered | informational |
@@ -333,3 +381,9 @@ A monitor must read the `.v2.json` file when it exists.
   transport errors.
 - Identical error lines are logged at most once per minute per mailbox; the
   next line reports how many were suppressed.
+- EWS breaker, one line each when it opens and when it closes:
+
+  ```
+  watch <mailbox>: backoff entered (<throttled|transient>, <n> consecutive failure(s)): no request to this mailbox before <RFC3339> (in <duration>) [ts=...]
+  m365 mail watch: <mailbox>: backoff left after <n> consecutive failure(s); requests resumed [ts=...]
+  ```

@@ -204,8 +204,10 @@ to match what you wrote.
 to a webhook (gog-compatible payload) — no public inbound endpoint required.
 It survives hook outages and lost delta tokens on its own (cursor saved per
 page, automatic IDs-only re-prime). `watch_mailboxes` in `config.toml` narrows
-`--all` to a subset of `allowed_mailboxes`. See **[docs/watch.md](docs/watch.md)**
-for usage, payload, and the reliability contract.
+`--all` to a subset of `allowed_mailboxes`. On EWS it honours Exchange's
+throttling backoff and yields to the agent's own commands. See
+**[docs/watch.md](docs/watch.md)** for usage, payload, the state file and the
+reliability contract.
 
 ## Output
 

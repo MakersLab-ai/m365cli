@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### fix(ews-watch): IDs-only sync, honour server backoff, isolate bad mail, health in state (GC 39c28a94)
+
+Incident: an on-prem Exchange mailbox never finished its first watch sync.
+Every 30 s poll asked SyncFolderItems for the whole inbox with bodies (512 per
+page, up to 500 pages); Exchange answered `ErrorServerBusy` ~2,300 times over
+4 days, and the agent's own `mail list` / `calendar list` failed with it.
+
+- **EWS runs the v2 watch engine.** IdOnly SyncFolderItems (no properties, no
+  body), 100 ids per page, at most 10 pages per poll; a prime records ids only
+  and delivers nothing. New mail is fetched one `GetItem` at a time through
+  the existing pending / delivery / drop machinery; the hook payload keeps its
+  fields. A v1 state file is migrated as on Graph and never modified.
+  `--include-changed` / `--include-deleted` stay on v1.
+- **Circuit breaker (EWS).** `ErrorServerBusy` (HTTP 500 fault or HTTP 200
+  inner code) is a typed error carrying `BackOffMilliseconds`. Any transient
+  failure (busy, 429, 5xx, timeout, network) ends the poll; no request to that
+  mailbox before `backoff_until` = max(server backoff, poll interval doubling
+  per failure − ≤20 % jitter, cap 30 min). The first poll after it is a
+  single probe request. Persisted across restarts. One log line when the
+  breaker opens and one when it closes.
+- **Bad mail is isolated.** Characters illegal in XML 1.0 (raw or `&#x1;`
+  style) are replaced with U+FFFD before any EWS response is parsed. An item
+  that still cannot be read is dropped as `fetch_400` after 3 attempts.
+- **Interactive commands first.** On EWS they never wait for the watcher's
+  breaker; on `ErrorServerBusy` they wait the server's backoff once if ≤ 10 s
+  and retry once, else fail with `Exchange is busy (ErrorServerBusy), retry in
+  N s`. They touch `watch/<mailbox>.interactive`; the watcher skips its poll
+  for 60 s after that.
+- **State v2 health keys** (still `version: 2`, omitted while zero):
+  `backoff_until`, `consecutive_failures`; `error_class` is `throttled` for
+  `ErrorServerBusy` and HTTP 503 on EWS. Graph state files are unchanged.
+
 ## v0.4.0 (proposed, unreleased)
 
 ### mail: folders, `--folder`, `move` — and deliberately no delete
