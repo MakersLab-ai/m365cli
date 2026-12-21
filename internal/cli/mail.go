@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/MakersLab-ai/m365cli/internal/config"
 	"github.com/MakersLab-ai/m365cli/internal/mail"
 	"github.com/MakersLab-ai/m365cli/internal/output"
+	"github.com/MakersLab-ai/m365cli/internal/watch"
 )
 
 // newMailCmd is the mail domain root (app-only, scoped by allowed_mailboxes).
@@ -47,6 +49,11 @@ func mailContext(mailbox string) (*config.Config, backend.Backend, string, error
 	be, err := newBackend(cfg)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	if cfg.Backend == "ews" {
+		// The agent's own request comes first: a running watcher skips its next
+		// poll of this mailbox (shared EWS throttling budget). Best effort.
+		_ = watch.MarkInteractive(watchStateDir(), mbx, time.Now())
 	}
 	return cfg, be, mbx, nil
 }

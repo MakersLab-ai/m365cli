@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/MakersLab-ai/m365cli/internal/backend"
+	ewsbackend "github.com/MakersLab-ai/m365cli/internal/backend/ews"
 	"github.com/MakersLab-ai/m365cli/internal/config"
+	"github.com/MakersLab-ai/m365cli/internal/ews"
 	"github.com/MakersLab-ai/m365cli/internal/watch"
 )
 
@@ -74,10 +76,11 @@ func newMailWatchPollCmd() *cobra.Command {
 
 			log := watch.NewLogger(os.Stderr)
 			hook := watch.NewHookClient(hookURL, hookToken)
-			stateDir := filepath.Join(filepath.Dir(flags.configPath), "watch")
+			stateDir := watchStateDir()
 			poll, engine, err := newWatchPoller(cfg, hook, stateDir, log, watchSettings{
 				folder: folder, includeBody: includeBody, maxBytes: maxBytes,
 				includeChanged: includeChanged, includeDeleted: includeDeleted, engine: eo,
+				interval: d, maxPagesSet: cmd.Flags().Changed("max-pages-per-poll"),
 			})
 			if err != nil {
 				return err
@@ -116,7 +119,7 @@ func newMailWatchPollCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&eo.CatchUpMaxAge, "catchup-max-age", 48*time.Hour, "no catch-up at all when the last good state is older than this")
 	cmd.Flags().DurationVar(&eo.PendingMaxAge, "pending-max-age", 24*time.Hour, "drop an undelivered message after it waited this long")
 	cmd.Flags().IntVar(&eo.MaxPostsPoll, "max-posts-per-poll", 20, "hook POSTs (one message each) per mailbox per poll; the rest waits for the next poll")
-	cmd.Flags().IntVar(&eo.MaxPagesPoll, "max-pages-per-poll", 500, "delta pages per mailbox per poll (a large prime continues next poll)")
+	cmd.Flags().IntVar(&eo.MaxPagesPoll, "max-pages-per-poll", 500, "delta pages per mailbox per poll (a large prime continues next poll; EWS default: 10 pages of 100 ids)")
 	cmd.Flags().DurationVar(&eo.PollDeadline, "poll-deadline", 3*time.Minute, "delta paging time per mailbox per poll")
 	return cmd
 }
@@ -141,18 +144,39 @@ type watchSettings struct {
 	maxBytes                       int
 	includeChanged, includeDeleted bool
 	engine                         watch.EngineOptions
+	interval                       time.Duration // poll interval: the EWS breaker's first wait
+	maxPagesSet                    bool          // --max-pages-per-poll given explicitly
 }
+
+// EWS watch tuning. IdOnly pages of 100 ids, at most 10 per poll: a large
+// prime spreads over polls instead of hammering the server in one go.
+const (
+	ewsWatchPageSize     = 100
+	ewsWatchMaxPagesPoll = 10
+	// ewsWatchYield: the watcher skips its poll while an interactive command
+	// used the mailbox within this window.
+	ewsWatchYield = 60 * time.Second
+)
 
 type pollFunc func(ctx context.Context, mailbox string) error
 
-// newWatchPoller picks the watch engine. The Graph backend uses the v2 engine
-// (state v2, IDs-only delta, per-page cursor, self-healing re-prime). The v1
-// syncer stays for the EWS backend and for --include-changed/--include-deleted,
-// which need change/delete events the IDs-only created-delta does not carry.
+// newWatchPoller picks the watch engine. Both backends use the v2 engine
+// (state v2, IDs-only delta, per-page cursor, self-healing re-prime); EWS adds
+// the circuit breaker, smaller bounded pages and yielding to interactive use.
+// The v1 syncer stays for --include-changed/--include-deleted, which need
+// change/delete events the IDs-only created-delta does not carry.
 func newWatchPoller(cfg *config.Config, hook watch.HookPoster, stateDir string, log *watch.Logger, s watchSettings) (pollFunc, string, error) {
-	legacy := cfg.Backend == "ews" || s.includeChanged || s.includeDeleted
-	if legacy {
-		be, err := newBackend(cfg)
+	if s.includeChanged || s.includeDeleted {
+		var be backend.Backend
+		var err error
+		if cfg.Backend == "ews" {
+			var c *ews.Client
+			if c, err = newEWSClient(cfg); err == nil {
+				be = ewsbackend.New(c) // no interactive busy retry in the watcher
+			}
+		} else {
+			be, err = newBackend(cfg)
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -167,14 +191,39 @@ func newWatchPoller(cfg *config.Config, hook watch.HookPoster, stateDir string, 
 		}
 		return syncer.SyncOnce, "v1", nil
 	}
-	client, err := newGraphClient(cfg)
-	if err != nil {
-		return nil, "", err
-	}
 	eo := s.engine
 	eo.Folder, eo.IncludeBody, eo.MaxBytes = s.folder, s.includeBody, s.maxBytes
-	engine := &watch.Engine{Graph: client, Hook: hook, Store: watch.NewV2Store(stateDir), Opts: eo, Log: log}
+	var reader watch.GraphReader
+	if cfg.Backend == "ews" {
+		c, err := newEWSClient(cfg)
+		if err != nil {
+			return nil, "", err
+		}
+		reader = ewsbackend.NewWatchReader(c)
+		eo = ewsEngineOptions(eo, s)
+	} else {
+		client, err := newGraphClient(cfg)
+		if err != nil {
+			return nil, "", err
+		}
+		reader = client
+	}
+	engine := &watch.Engine{Graph: reader, Hook: hook, Store: watch.NewV2Store(stateDir), Opts: eo, Log: log}
 	return engine.Poll, "v2", nil
+}
+
+// ewsEngineOptions applies the EWS defaults: IdOnly pages of 100, at most 10
+// pages per poll (unless --max-pages-per-poll is given), the circuit breaker
+// starting at the poll interval, and yielding to interactive commands.
+func ewsEngineOptions(eo watch.EngineOptions, s watchSettings) watch.EngineOptions {
+	eo.PageSize = ewsWatchPageSize
+	if !s.maxPagesSet {
+		eo.MaxPagesPoll = ewsWatchMaxPagesPoll
+	}
+	eo.Breaker = true
+	eo.BackoffBase = s.interval
+	eo.YieldWindow = ewsWatchYield
+	return eo
 }
 
 // resolveWatchMailboxes returns the concrete mailbox set to poll.

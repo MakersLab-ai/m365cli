@@ -68,10 +68,17 @@ m365 --config config.toml calendar list --start 2026-06-29T00:00:00 --end 2026-0
 m365 --config config.toml mail watch poll --hook-url http://127.0.0.1:18789/hooks/m365 --hook-token <secret>
 ```
 
-`mail watch poll` uses EWS SyncFolderItems; the opaque SyncState is the cursor,
-persisted per mailbox under the config directory. EWS still uses the v1 watch
-engine (state file `<mailbox>__<folder>.json`); the v2 engine described in
-[watch.md](watch.md) is Graph-only for now.
+`mail watch poll` uses EWS SyncFolderItems (IdOnly); the opaque SyncState is
+the cursor, persisted per mailbox under the config directory. EWS runs the v2
+watch engine (state file `<mailbox>__<folder>.v2.json`) with a circuit breaker
+that honours Exchange's `ErrorServerBusy` backoff, and yields to the agent's
+own commands; see [watch.md → EWS](watch.md#ews-on-premise-exchange). An
+existing v1 state file is migrated like on Graph (IDs-only re-prime, v1 file
+left untouched). `--include-changed` / `--include-deleted` still use v1.
+
+Interactive commands that hit `ErrorServerBusy` wait the server's backoff once
+if it is at most 10 s and retry once; otherwise they fail with
+`Exchange is busy (ErrorServerBusy), retry in N s`.
 
 A `401` error means the service account credentials or impersonation rights are
 wrong; an EWS `ResponseCode` (e.g. `ErrorImpersonateUserDenied`) points at the

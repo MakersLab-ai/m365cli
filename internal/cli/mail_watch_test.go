@@ -3,8 +3,10 @@ package cli
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MakersLab-ai/m365cli/internal/config"
+	"github.com/MakersLab-ai/m365cli/internal/watch"
 )
 
 func TestParseIntervalAcceptsDurationsAndBareSeconds(t *testing.T) {
@@ -87,5 +89,16 @@ func TestWatchPollRejectsBadFlagsBeforeDoingAnything(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), strings.TrimPrefix(args[0], "--")) {
 			t.Errorf("%v: want a flag error, got %v", args, err)
 		}
+	}
+}
+
+func TestEWSEngineOptionsBoundThePollAndTurnOnTheBreaker(t *testing.T) {
+	eo := ewsEngineOptions(watch.EngineOptions{MaxPagesPoll: 500}, watchSettings{interval: 45 * time.Second})
+	if eo.PageSize != 100 || eo.MaxPagesPoll != 10 || !eo.Breaker || eo.BackoffBase != 45*time.Second || eo.YieldWindow != time.Minute {
+		t.Errorf("EWS defaults = %+v", eo)
+	}
+	eo = ewsEngineOptions(watch.EngineOptions{MaxPagesPoll: 3}, watchSettings{interval: 30 * time.Second, maxPagesSet: true})
+	if eo.MaxPagesPoll != 3 {
+		t.Errorf("an explicit --max-pages-per-poll must win, got %d", eo.MaxPagesPoll)
 	}
 }

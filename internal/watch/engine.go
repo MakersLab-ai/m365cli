@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"strconv"
@@ -35,6 +36,20 @@ type EngineOptions struct {
 	PendingCap    int           // max pending ids; oldest dropped beyond (default 500)
 	MaxPostsPoll  int           // max hook POSTs (one message each) per mailbox per poll (default 20)
 	FloorMargin   time.Duration // floor = prime start minus this (default 10m)
+
+	// Breaker turns on the per-mailbox circuit breaker (EWS backend). After a
+	// transient failure (throttled, 5xx, timeout, network) of any request the
+	// poll stops at once and no request goes to that mailbox before
+	// backoff_until (persisted in the state, so a restart honours it): the
+	// server's BackOffMilliseconds/Retry-After, at least BackoffBase doubling
+	// per consecutive failure (with jitter), capped at BackoffMax. The first
+	// poll after a backoff is a probe: one delta request, nothing else.
+	Breaker     bool
+	BackoffBase time.Duration // first breaker wait (default 30s ≈ the poll interval)
+	BackoffMax  time.Duration // breaker cap (default 30m)
+	// YieldWindow > 0: skip the poll while an interactive command used the
+	// mailbox within this window (see MarkInteractive).
+	YieldWindow time.Duration
 }
 
 func (o EngineOptions) withDefaults() EngineOptions {
@@ -61,6 +76,8 @@ func (o EngineOptions) withDefaults() EngineOptions {
 	def(&o.PendingCap, 500)
 	def(&o.MaxPostsPoll, 20)
 	defD(&o.FloorMargin, 10*time.Minute)
+	defD(&o.BackoffBase, 30*time.Second)
+	defD(&o.BackoffMax, 30*time.Minute)
 	return o
 }
 
@@ -75,10 +92,20 @@ type Engine struct {
 	Opts  EngineOptions
 	Log   *Logger
 	Now   func() time.Time
+	// Rand returns a float in [0,1) for the breaker's jitter (nil = math/rand).
+	Rand func() float64
 
 	notBefore map[string]time.Time // mailbox → Retry-After horizon
 	locks     map[string]*os.File  // mailbox → held state lock
 	pollDrops int                  // messages dropped in the current Poll
+	tripped   bool                 // the breaker opened in the current Poll
+	// fetchOK / fetchDeferred: in the current Poll a message fetch succeeded /
+	// a pending message was skipped because its own backoff runs.
+	fetchOK, fetchDeferred bool
+	// yieldSince: start of the current streak of polls skipped for
+	// interactive use, per mailbox (in memory; a restart starts fresh).
+	yieldSince  map[string]time.Time
+	yieldForced map[string]bool // a forced poll is pending (it restarts the streak once it sends)
 }
 
 // Close releases the per-mailbox state locks.
@@ -110,8 +137,14 @@ const (
 	// maxBadRequestsPoll 400s in one poll end that poll's deliveries.
 	maxBadRequests     = 3
 	maxBadRequestsPoll = 5
+	// maxTransientFails transient fetch failures of one message, each while
+	// other fetches succeeded in between (breaker on) → dropped (fetch_failed).
+	maxTransientFails = 5
 	// maxRetryAfter caps a server-requested backoff.
 	maxRetryAfter = 10 * time.Minute
+	// maxYield: the watcher skips polls for interactive use at most this long
+	// in a row, then polls once anyway.
+	maxYield = 5 * time.Minute
 )
 
 // messageSelect is the production field list for the per-message fetch; the
@@ -140,20 +173,97 @@ func (e *Engine) Poll(ctx context.Context, mailbox string) error {
 	if err := e.lock(mailbox); err != nil {
 		return err
 	}
+	if e.yieldToInteractive(mailbox) {
+		return nil // the agent's own request comes first
+	}
 	st, err := e.load(mailbox)
 	if err != nil {
 		return err
 	}
-	e.pollDrops = 0
+	e.pollDrops, e.tripped, e.fetchOK, e.fetchDeferred = 0, false, false, false
+	probe := false
+	if e.Opts.Breaker {
+		now := e.now()
+		if max := now.Add(e.Opts.BackoffMax); st.BackoffUntil.After(max) {
+			st.BackoffUntil = max // never wait longer than the cap (clock jump, edited file)
+			if err := e.Store.Save(mailbox, e.Opts.Folder, st); err != nil {
+				return err
+			}
+		}
+		if now.Before(st.BackoffUntil) {
+			return nil // breaker open: no request before backoff_until
+		}
+		// Half-open: the first poll after a backoff is a single probe request.
+		probe = !st.BackoffUntil.IsZero()
+	}
+	if e.yieldForced[mailbox] {
+		// The forced poll is about to send a request: a new yield streak may start.
+		delete(e.yieldForced, mailbox)
+		e.yieldSince[mailbox] = e.now()
+	}
 	deadline := e.now().Add(e.Opts.PollDeadline)
 	seen := newCappedSet(st.Seen, seenCap)
-	syncErr := e.syncDelta(ctx, mailbox, st, seen, deadline)
+	maxPages := e.Opts.MaxPagesPoll
+	if probe {
+		maxPages = 1 // half-open: one probe request, not a burst
+	}
+	syncErr := e.syncDelta(ctx, mailbox, st, seen, deadline, maxPages)
+	if e.Opts.Breaker && (e.tripped || probe) {
+		if !e.tripped && syncErr == nil && ctx.Err() == nil {
+			e.probeSucceeded(mailbox, st)
+		}
+		return syncErr // after a failure or a probe nothing else this poll
+	}
 	var catchErr error
 	if !st.Priming && st.CatchUp != nil {
 		catchErr = e.catchUp(ctx, mailbox, st, seen)
+		if e.tripped {
+			return errors.Join(syncErr, catchErr)
+		}
 	}
 	deliverErr := e.deliver(ctx, mailbox, st, deadline)
+	if e.Opts.Breaker && !e.tripped && syncErr == nil && ctx.Err() == nil && (e.fetchOK || !e.fetchDeferred) {
+		// A full poll (sync, catch-up, delivery) without a transient failure:
+		// only now is the server healthy again. A poll that only skipped a
+		// message still backing off proves nothing about GetItem, so it
+		// keeps the counter (else a server failing every GetItem never
+		// sees the backoff grow).
+		e.closeBreaker(mailbox, st)
+	}
 	return errors.Join(syncErr, catchErr, deliverErr)
+}
+
+// yieldToInteractive reports whether this poll should be skipped because an
+// interactive command used the mailbox within YieldWindow. Yielding is capped
+// at maxYield in a row: then one poll runs regardless, so an agent that uses
+// the CLI without pause cannot starve the watcher.
+func (e *Engine) yieldToInteractive(mailbox string) bool {
+	w := e.Opts.YieldWindow
+	if w <= 0 {
+		return false
+	}
+	now := e.now()
+	age, ok := interactiveSince(e.Store.dir, mailbox, now)
+	if !ok || age <= -w || age >= w {
+		delete(e.yieldSince, mailbox)
+		delete(e.yieldForced, mailbox)
+		return false
+	}
+	if e.yieldSince == nil {
+		e.yieldSince, e.yieldForced = map[string]time.Time{}, map[string]bool{}
+	}
+	since, yielding := e.yieldSince[mailbox]
+	if !yielding {
+		e.yieldSince[mailbox] = now
+		e.Log.Infof("%s: interactive use in the last %s; watcher yields (at most %s in a row)", mailbox, w, maxYield)
+		return true
+	}
+	if now.Sub(since) < maxYield {
+		return true
+	}
+	e.yieldForced[mailbox] = true // the streak restarts once this poll sends a request
+	e.Log.Infof("%s: yielded to interactive use for %s; polling once anyway", mailbox, now.Sub(since).Round(time.Second))
+	return false
 }
 
 func (e *Engine) lock(mailbox string) error {
@@ -272,7 +382,7 @@ func (e *Engine) startPrime(mailbox string, st *StateV2, anchor time.Time, why s
 }
 
 // syncDelta pages the delta cursor, persisting after every page.
-func (e *Engine) syncDelta(ctx context.Context, mailbox string, st *StateV2, seen *cappedSet, deadline time.Time) error {
+func (e *Engine) syncDelta(ctx context.Context, mailbox string, st *StateV2, seen *cappedSet, deadline time.Time, maxPages int) error {
 	folder := e.Opts.Folder
 	reprimed := false
 	if now := e.now(); !st.Priming && !st.StaleRound && st.NextLink == "" && st.CatchUp == nil &&
@@ -290,7 +400,7 @@ func (e *Engine) syncDelta(ctx context.Context, mailbox string, st *StateV2, see
 		exclude = newCappedSet(st.CatchUp.Exclude, 0)
 	}
 	for pages := 0; ; pages++ {
-		if pages >= e.Opts.MaxPagesPoll || e.now().After(deadline) {
+		if pages >= maxPages || e.now().After(deadline) {
 			if st.Priming {
 				e.Log.Infof("%s: prime paused after %d pages this poll; resumes from the saved page next poll", mailbox, pages)
 			}
@@ -334,6 +444,7 @@ func (e *Engine) syncDelta(ctx context.Context, mailbox string, st *StateV2, see
 				continue
 			}
 			e.noteError(mailbox, st, err)
+			e.tripBreaker(ctx, mailbox, st, err)
 			_ = e.Store.Save(mailbox, folder, st) // error counters only; cursor unchanged
 			return err
 		}
@@ -400,7 +511,12 @@ func (e *Engine) syncDelta(ctx context.Context, mailbox string, st *StateV2, see
 				st.LastRoundCompletedAt = now
 			}
 		}
-		st.ErrorClass, st.ErrorCount = "", 0
+		if !e.Opts.Breaker {
+			// With the breaker the error class stays until a full poll
+			// succeeds (closeBreaker): a good sync page does not mean that
+			// GetItem/FindItem work again.
+			st.ErrorClass, st.ErrorCount = "", 0
+		}
 		st.StuckLink, st.StuckSince, st.StuckCount = "", time.Time{}, 0
 		st.Seen = seen.slice()
 		if st.CatchUp != nil && exclude != nil {
@@ -468,6 +584,17 @@ func (e *Engine) catchUp(ctx context.Context, mailbox string, st *StateV2, seen 
 			return e.Store.Save(mailbox, e.Opts.Folder, st)
 		}
 	}
+	if e.Opts.Breaker {
+		e.noteError(mailbox, st, err)
+		if e.tripBreaker(ctx, mailbox, st, err) || (ctx.Err() != nil) {
+			// A busy or unreachable server says nothing about the catch-up
+			// itself: don't spend one of its attempts on it.
+			if serr := e.Store.Save(mailbox, e.Opts.Folder, st); serr != nil {
+				return serr
+			}
+			return fmt.Errorf("catch-up: %w", err)
+		}
+	}
 	cu.Attempts++
 	if cu.Attempts >= catchUpMaxAttempts {
 		e.Log.Errorf(mailbox, "catch-up failed %d times, giving up (no catch-up delivered): %v", cu.Attempts, err)
@@ -530,6 +657,7 @@ func (e *Engine) deliver(ctx context.Context, mailbox string, st *StateV2, deadl
 		}
 		p := &st.Pending[i]
 		if now.Before(p.NextAttemptAt) {
+			e.fetchDeferred = true
 			i++ // this message's fetch is backing off; the rest may proceed
 			continue
 		}
@@ -548,6 +676,35 @@ func (e *Engine) deliver(ctx context.Context, mailbox string, st *StateV2, deadl
 			errs = append(errs, fmt.Errorf("fetch message #%s: %s", shortHash(p.ID), hideID(err, p.ID)))
 			if ra := retryAfter(err); ra > 0 {
 				e.backoff(mailbox, now.Add(ra))
+			}
+			if e.Opts.Breaker && transient(err) && ctx.Err() == nil {
+				if p.PeerOK && !throttled(err) {
+					// Other fetches succeeded since this one last failed: the
+					// server is fine, this message is the problem. Don't open
+					// the breaker for it, skip it, and drop it after
+					// maxTransientFails such failures.
+					p.PeerOK = false
+					p.TransientFails++
+					if p.TransientFails >= maxTransientFails {
+						e.Log.Errorf(mailbox, "dropping message #%s: its fetch failed %d times while other messages were fetched fine",
+							shortHash(p.ID), p.TransientFails)
+						e.recordDrop(st, dropFetchFailed, 1)
+						remove(i)
+						continue
+					}
+					i++
+					continue
+				}
+				p.PeerOK = false
+				e.noteError(mailbox, st, err)
+				if e.tripBreaker(ctx, mailbox, st, err) {
+					// Not first in line after the backoff: the next full poll
+					// tries the other pending mail before this one again.
+					p.NextAttemptAt = st.BackoffUntil.Add(backoffFor(p.Attempts) + e.Opts.BackoffBase)
+					break // server busy or unreachable: no further request
+				}
+			} else if e.Opts.Breaker {
+				e.noteError(mailbox, st, err)
 			}
 			s := httpStatus(err)
 			if s == 429 || s >= 500 || s == 0 || s == 401 || s == 403 {
@@ -568,6 +725,16 @@ func (e *Engine) deliver(ctx context.Context, mailbox string, st *StateV2, deadl
 			}
 			i++
 			continue
+		}
+		e.fetchOK = true
+		if e.Opts.Breaker {
+			// This fetch worked: a message whose fetch failed earlier and then
+			// fails again is suspect (see PeerOK).
+			for j := range st.Pending {
+				if j != i && st.Pending[j].Attempts > 0 {
+					st.Pending[j].PeerOK = true
+				}
+			}
 		}
 		var probe struct {
 			Received time.Time `json:"receivedDateTime"`
@@ -676,13 +843,14 @@ func (e *Engine) capPending(mailbox string, st *StateV2) []PendingMsg {
 
 // Drop reasons (keys of dropped_by_reason).
 const (
-	dropExpired    = "expired_24h" // pending longer than PendingMaxAge
-	dropTooOld     = "too_old"     // received before now-CatchUpWindow or before the floor
-	dropRejected   = "rejected"    // hook answered 4xx maxRejects times
-	dropPendingCap = "pending_cap" // pending list over PendingCap
-	dropFetch404   = "fetch_404"   // gone before delivery (moved/deleted)
-	dropFetch400   = "fetch_400"   // its fetch answered 400 maxBadRequests times
-	dropStateReset = "state_reset" // undelivered mail lost with a corrupt state file
+	dropExpired     = "expired_24h"  // pending longer than PendingMaxAge
+	dropTooOld      = "too_old"      // received before now-CatchUpWindow or before the floor
+	dropRejected    = "rejected"     // hook answered 4xx maxRejects times
+	dropPendingCap  = "pending_cap"  // pending list over PendingCap
+	dropFetch404    = "fetch_404"    // gone before delivery (moved/deleted)
+	dropFetch400    = "fetch_400"    // its fetch answered 400 maxBadRequests times
+	dropFetchFailed = "fetch_failed" // its fetch failed transiently maxTransientFails times while others succeeded (EWS)
+	dropStateReset  = "state_reset"  // undelivered mail lost with a corrupt state file
 )
 
 // recordDrop updates the dropped-mail counters in st.
@@ -717,7 +885,7 @@ func (e *Engine) noteError(mailbox string, st *StateV2, err error) {
 	switch s := httpStatus(err); {
 	case syncStateLost(err):
 		class = "sync_state_lost"
-	case s == 429:
+	case s == 429 || throttled(err):
 		class = "throttled"
 	case s == 401 || s == 403:
 		class = "auth"
@@ -732,6 +900,86 @@ func (e *Engine) noteError(mailbox string, st *StateV2, err error) {
 	st.LastErrorAt = e.now()
 	if ra := retryAfter(err); ra > 0 {
 		e.backoff(mailbox, e.now().Add(ra))
+	}
+}
+
+// transient: a failure of the server or the path to it, not of this request:
+// throttled, 429, 5xx, or no HTTP answer at all (timeout, connection error).
+func transient(err error) bool {
+	s := httpStatus(err)
+	return throttled(err) || s == 429 || s >= 500 || s == 0
+}
+
+// breakerWait is BackoffBase doubling per consecutive failure, capped at
+// BackoffMax, minus up to 20 % jitter (so it never exceeds the cap and
+// several watchers do not probe in lockstep).
+func (e *Engine) breakerWait(failures int) time.Duration {
+	d, max := e.Opts.BackoffBase, e.Opts.BackoffMax
+	for i := 1; i < failures && d < max; i++ {
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	r := e.Rand
+	if r == nil {
+		r = rand.Float64
+	}
+	return d - time.Duration(float64(d)/5*r())
+}
+
+// tripBreaker opens the breaker after a transient failure (Breaker on): count
+// it, persist backoff_until = now + max(server backoff, breakerWait) and log
+// one line. It reports whether the breaker opened. A cancelled context (the
+// watcher is stopping) is not a server failure.
+func (e *Engine) tripBreaker(ctx context.Context, mailbox string, st *StateV2, err error) bool {
+	if !e.Opts.Breaker || e.tripped || ctx.Err() != nil || !transient(err) {
+		return false
+	}
+	e.tripped = true
+	st.ConsecutiveFailures++
+	wait := e.breakerWait(st.ConsecutiveFailures)
+	if ra := retryAfter(err); ra > wait {
+		wait = min(ra, e.Opts.BackoffMax)
+	}
+	now := e.now()
+	st.BackoffUntil = now.Add(wait).UTC()
+	class := "transient"
+	if throttled(err) || httpStatus(err) == 429 {
+		class = "throttled"
+	}
+	e.Log.Errorf(mailbox, "backoff entered (%s, %d consecutive failure(s)): no request to this mailbox before %s (in %s)",
+		class, st.ConsecutiveFailures, st.BackoffUntil.Format(time.RFC3339), wait.Round(time.Second))
+	if serr := e.Store.Save(mailbox, e.Opts.Folder, st); serr != nil {
+		e.Log.Errorf(mailbox, "save watch state: %v", serr)
+	}
+	return true
+}
+
+// probeSucceeded: the probe after a backoff got through. Only backoff_until
+// is cleared (the next poll runs in full); consecutive_failures stays until a
+// full poll succeeds, so a server that answers the cheap sync but keeps
+// failing GetItem/FindItem still sees the backoff grow.
+func (e *Engine) probeSucceeded(mailbox string, st *StateV2) {
+	st.BackoffUntil = time.Time{}
+	if err := e.Store.Save(mailbox, e.Opts.Folder, st); err != nil {
+		e.Log.Errorf(mailbox, "save watch state: %v", err)
+	}
+}
+
+// closeBreaker resets the breaker and the error class after a full poll
+// without a transient failure.
+func (e *Engine) closeBreaker(mailbox string, st *StateV2) {
+	if st.ConsecutiveFailures == 0 && st.BackoffUntil.IsZero() && st.ErrorClass == "" && st.ErrorCount == 0 {
+		return
+	}
+	if st.ConsecutiveFailures > 0 {
+		e.Log.Infof("%s: backoff left after %d consecutive failure(s); requests resumed", mailbox, st.ConsecutiveFailures)
+	}
+	st.ConsecutiveFailures, st.BackoffUntil = 0, time.Time{}
+	st.ErrorClass, st.ErrorCount = "", 0
+	if err := e.Store.Save(mailbox, e.Opts.Folder, st); err != nil {
+		e.Log.Errorf(mailbox, "save watch state: %v", err)
 	}
 }
 
@@ -758,6 +1006,11 @@ func httpStatus(err error) int {
 		return s.HTTPStatus()
 	}
 	return 0
+}
+
+func throttled(err error) bool {
+	var s interface{ Throttled() bool }
+	return errors.As(err, &s) && s.Throttled()
 }
 
 func retryAfter(err error) time.Duration {
