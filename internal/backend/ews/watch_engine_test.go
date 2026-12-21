@@ -50,6 +50,9 @@ type fakeEWS struct {
 	// faults are applied to the next requests, one each: "busy-fault:<ms>",
 	// "busy-inner:<ms>", "503", "slow".
 	faults []string
+	// always[op] is applied to every request of that operation (after the
+	// one-shot faults), e.g. always["GetItem"] = "busy-inner:1000".
+	always map[string]string
 	slow   time.Duration
 }
 
@@ -121,6 +124,25 @@ func busyInner(op string, ms int) string {
 		`</m:` + op + `ResponseMessage></m:ResponseMessages></m:` + op + `Response>` + soapTail
 }
 
+// iseInnerBusy is the documented HTTP 200 shape: ResponseCode
+// ErrorInternalServerError with an inner ErrorServerBusy in MessageXml.
+func iseInnerBusy(op string, ms int) string {
+	return soapHead + `<m:` + op + `Response ` + nsMT + `><m:ResponseMessages><m:` + op + `ResponseMessage ResponseClass="Error">` +
+		`<m:MessageText>An internal server error occurred. The operation failed.</m:MessageText>` +
+		`<m:ResponseCode>ErrorInternalServerError</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>` +
+		`<m:MessageXml><t:Value Name="InnerErrorMessageText">The server cannot service this request right now. Try again later.</t:Value>` +
+		`<t:Value Name="InnerErrorResponseCode">ErrorServerBusy</t:Value><t:Value Name="InnerErrorDescriptiveLinkKey">0</t:Value>` +
+		`<t:Value Name="BackOffMilliseconds">` + strconv.Itoa(ms) + `</t:Value></m:MessageXml>` +
+		`</m:` + op + `ResponseMessage></m:ResponseMessages></m:` + op + `Response>` + soapTail
+}
+
+// errorCode is an HTTP 200 response message failing with code.
+func errorCode(op, code string) string {
+	return soapHead + `<m:` + op + `Response ` + nsMT + `><m:ResponseMessages><m:` + op + `ResponseMessage ResponseClass="Error">` +
+		`<m:MessageText>fake ` + code + `</m:MessageText><m:ResponseCode>` + code + `</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>` +
+		`</m:` + op + `ResponseMessage></m:ResponseMessages></m:` + op + `Response>` + soapTail
+}
+
 func (f *fakeEWS) serve(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	body := string(b)
@@ -134,6 +156,9 @@ func (f *fakeEWS) serve(w http.ResponseWriter, r *http.Request) {
 	if len(f.faults) > 0 {
 		fault, f.faults = f.faults[0], f.faults[1:]
 	}
+	if fault == "" && f.always != nil {
+		fault = f.always[op]
+	}
 	slow := f.slow
 	f.mu.Unlock()
 
@@ -146,6 +171,16 @@ func (f *fakeEWS) serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(fault, "busy-inner:"):
 		ms, _ := strconv.Atoi(strings.TrimPrefix(fault, "busy-inner:"))
 		_, _ = io.WriteString(w, busyInner(op, ms))
+		return
+	case strings.HasPrefix(fault, "ise-inner:"):
+		ms, _ := strconv.Atoi(strings.TrimPrefix(fault, "ise-inner:"))
+		_, _ = io.WriteString(w, iseInnerBusy(op, ms))
+		return
+	case strings.HasPrefix(fault, "code:"):
+		_, _ = io.WriteString(w, errorCode(op, strings.TrimPrefix(fault, "code:")))
+		return
+	case fault == "html200":
+		_, _ = io.WriteString(w, "<html><body>Please log in to the proxy</body></html>")
 		return
 	case fault == "503":
 		w.WriteHeader(503)
@@ -497,8 +532,23 @@ func TestEWSBusyFaultIsHonouredAcrossRestartThenOneProbe(t *testing.T) {
 		t.Fatalf("after the backoff: %d request(s), want exactly 1 probe", n-before)
 	}
 	st = h.state()
+	if st.ConsecutiveFailures != 1 || !st.BackoffUntil.IsZero() {
+		t.Errorf("a good probe clears only backoff_until: failures=%d until=%v", st.ConsecutiveFailures, st.BackoffUntil)
+	}
+	if strings.Contains(h.log.String(), "backoff left") {
+		t.Error("the breaker must not report closed after the probe alone")
+	}
+	if len(h.hook.all()) != 0 {
+		t.Error("the probe poll must not deliver")
+	}
+	h.advance(30 * time.Second)
+	h.mustPoll() // full poll: sync + delivery succeed → breaker closed
+	if got := h.hook.all(); len(got) != 1 || !strings.Contains(got[0], `"id":"new-1"`) {
+		t.Errorf("after the probe the next poll delivers: %v", got)
+	}
+	st = h.state()
 	if st.ConsecutiveFailures != 0 || !st.BackoffUntil.IsZero() {
-		t.Errorf("a successful probe must reset the breaker: %d, %v", st.ConsecutiveFailures, st.BackoffUntil)
+		t.Errorf("a full good poll must reset the breaker: %d, %v", st.ConsecutiveFailures, st.BackoffUntil)
 	}
 	raw = h.rawState()
 	if _, ok := raw["backoff_until"]; ok {
@@ -506,14 +556,6 @@ func TestEWSBusyFaultIsHonouredAcrossRestartThenOneProbe(t *testing.T) {
 	}
 	if _, ok := raw["consecutive_failures"]; ok {
 		t.Error("consecutive_failures must be omitted after the reset")
-	}
-	if len(h.hook.all()) != 0 {
-		t.Error("the probe poll must not deliver")
-	}
-	h.advance(30 * time.Second)
-	h.mustPoll()
-	if got := h.hook.all(); len(got) != 1 || !strings.Contains(got[0], `"id":"new-1"`) {
-		t.Errorf("after the probe the next poll delivers: %v", got)
 	}
 
 	log := h.log.String()
@@ -626,7 +668,7 @@ func TestEWSUnreadableMailIsDroppedAndTheCursorAdvances(t *testing.T) {
 	h := primed(t, 1)
 	h.advance(30 * time.Second)
 	bad := h.ews.add("bad", h.now, "")
-	bad.raw = "<<<this is not xml"
+	bad.raw = soapHead + `<m:GetItemResponse ` + nsMT + `><m:ResponseMessages><broken` // truncated SOAP
 	h.ews.add("good", h.now, "fine")
 	if err := h.poll(); err == nil { // first attempt fails for "bad"; "good" is delivered
 		t.Fatal("want the fetch error for the unreadable mail")
@@ -684,5 +726,215 @@ func TestEWSWatchReaderCatchUpFiltersBySince(t *testing.T) {
 	}
 	if want := `{"value":[{"id":"newer","receivedDateTime":"2026-12-21T08:59:00Z"}]}`; string(got) != want {
 		t.Errorf("catch-up list = %s, want %s", got, want)
+	}
+}
+
+// Review round 1 (GC 39c28a94) ------------------------------------------------
+
+// An unknown or server-side EWS code on GetItem is transient: the mail stays
+// pending (no fetch_400 drop) and the breaker opens.
+func TestEWSServerSideCodesOnGetItemBackOffInsteadOfDropping(t *testing.T) {
+	for code, class := range map[string]string{
+		"ErrorExceededConnectionCount": "throttled", "ErrorTooManyObjectsOpened": "throttled",
+		"ErrorInsufficientResources": "throttled", "ErrorADUnavailable": "transient",
+		"ErrorMailboxFailover": "transient", "ErrorSomethingNew": "transient",
+	} {
+		t.Run(code, func(t *testing.T) {
+			h := primed(t, 1)
+			h.ews.add("new-1", h.now, "a")
+			h.ews.always = map[string]string{"GetItem": "code:" + code}
+			for i := 0; i < 12; i++ {
+				h.advance(31 * time.Minute)
+				_ = h.poll()
+			}
+			st := h.state()
+			if len(st.Pending) != 1 || st.DroppedTotal != 0 {
+				t.Errorf("mail dropped during %s: pending=%d dropped=%v", code, len(st.Pending), st.DroppedByReason)
+			}
+			if st.ErrorClass != class || st.ConsecutiveFailures == 0 {
+				t.Errorf("class=%q failures=%d, want %q and an open breaker", st.ErrorClass, st.ConsecutiveFailures, class)
+			}
+		})
+	}
+}
+
+// Server-side codes on SyncFolderItems never count as a stuck cursor: no
+// re-prime, however long they last.
+func TestEWSServerSideCodesOnSyncNeverRePrime(t *testing.T) {
+	for _, code := range []string{"ErrorExceededConnectionCount", "ErrorADUnavailable", "ErrorMailboxMoveInProgress", "ErrorSomethingNew"} {
+		t.Run(code, func(t *testing.T) {
+			h := primed(t, 1)
+			delta := h.state().DeltaLink
+			h.ews.always = map[string]string{"SyncFolderItems": "code:" + code}
+			for i := 0; i < 10; i++ {
+				h.advance(31 * time.Minute)
+				_ = h.poll()
+			}
+			st := h.state()
+			if st.Priming || st.DeltaLink != delta || st.StuckCount != 0 {
+				t.Errorf("%s re-primed or counted as stuck: priming=%v delta=%q stuck=%d", code, st.Priming, st.DeltaLink, st.StuckCount)
+			}
+			if st.ConsecutiveFailures < 5 {
+				t.Errorf("breaker not open: failures=%d", st.ConsecutiveFailures)
+			}
+		})
+	}
+}
+
+// Item-specific codes keep the poison path: dropped as fetch_400, cursor moved on.
+func TestEWSItemCodeOnGetItemIsDroppedAsFetch400(t *testing.T) {
+	h := primed(t, 1)
+	h.ews.add("bad", h.now, "a")
+	h.ews.always = map[string]string{"GetItem": "code:ErrorCorruptData"}
+	for i := 0; i < 6; i++ {
+		h.advance(5 * time.Minute)
+		_ = h.poll()
+	}
+	st := h.state()
+	if len(st.Pending) != 0 || st.DroppedByReason["fetch_400"] != 1 || st.ConsecutiveFailures != 0 {
+		t.Errorf("pending=%d dropped=%v failures=%d", len(st.Pending), st.DroppedByReason, st.ConsecutiveFailures)
+	}
+}
+
+// A cheap sync that works must not hide a GetItem that keeps failing: the
+// backoff still grows to the cap.
+func TestEWSBackoffGrowsWhenOnlyGetItemFails(t *testing.T) {
+	h := primed(t, 1)
+	h.ews.add("new-1", h.now, "a")
+	h.ews.always = map[string]string{"GetItem": "busy-inner:1000"}
+	var waits []time.Duration
+	last := 0
+	for i := 0; i < 40 && len(waits) < 9; i++ {
+		h.advance(time.Second)
+		if st := h.state(); h.now.Before(st.BackoffUntil) {
+			h.now = st.BackoffUntil
+		}
+		_ = h.poll()
+		if st := h.state(); st.ConsecutiveFailures > last {
+			last = st.ConsecutiveFailures
+			waits = append(waits, st.BackoffUntil.Sub(h.now))
+		}
+	}
+	want := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute,
+		16 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+	if fmt.Sprint(waits) != fmt.Sprint(want) {
+		t.Errorf("waits = %v, want %v", waits, want)
+	}
+}
+
+// The documented HTTP 200 shape (ErrorInternalServerError with an inner
+// ErrorServerBusy) is throttling with the server's BackOffMilliseconds.
+func TestEWSInternalServerErrorWithInnerBusyIsThrottled(t *testing.T) {
+	h := primed(t, 1)
+	h.advance(30 * time.Second)
+	h.ews.inject("ise-inner:90000")
+	err := h.poll()
+	if err == nil || !strings.Contains(err.Error(), "Exchange is busy (ErrorServerBusy), retry in 90 s") {
+		t.Fatalf("err = %v", err)
+	}
+	st := h.state()
+	if st.ErrorClass != "throttled" || !st.BackoffUntil.Equal(h.now.Add(90*time.Second)) {
+		t.Errorf("class=%q until=%v", st.ErrorClass, st.BackoffUntil)
+	}
+}
+
+// A proxy page with HTTP 200 is transient, not an unreadable (droppable) mail.
+func TestEWSNonSOAP200IsTransientNotADrop(t *testing.T) {
+	h := primed(t, 1)
+	h.ews.add("new-1", h.now, "a")
+	h.ews.always = map[string]string{"GetItem": "html200"}
+	for i := 0; i < 8; i++ {
+		h.advance(31 * time.Minute)
+		_ = h.poll()
+	}
+	st := h.state()
+	if len(st.Pending) != 1 || st.DroppedTotal != 0 || st.ErrorClass != "transient" || st.ConsecutiveFailures == 0 {
+		t.Errorf("pending=%d dropped=%v class=%q failures=%d", len(st.Pending), st.DroppedByReason, st.ErrorClass, st.ConsecutiveFailures)
+	}
+}
+
+// Transient catch-up failures do not use up the catch-up's attempts.
+func TestEWSTransientCatchUpFailuresDoNotCountAsAttempts(t *testing.T) {
+	h := newEWSHarness(t)
+	h.seed(1)
+	h.ews.always = map[string]string{"FindItem": "503"}
+	for i := 0; i < 12; i++ {
+		if st, status, _, _ := watch.NewV2Store(h.dir).Load(wmbx, "inbox"); status == watch.LoadOK && h.now.Before(st.BackoffUntil) {
+			h.now = st.BackoffUntil
+		}
+		h.advance(time.Second)
+		_ = h.poll()
+	}
+	st := h.state()
+	if st.CatchUp == nil || st.CatchUp.Attempts != 0 {
+		t.Fatalf("catch-up must survive transient failures: %+v", st.CatchUp)
+	}
+	h.ews.always = nil
+	h.now = st.BackoffUntil.Add(time.Second)
+	h.mustPoll() // probe
+	h.advance(30 * time.Second)
+	h.mustPoll() // full poll runs the catch-up
+	if st := h.state(); st.CatchUp != nil || st.ConsecutiveFailures != 0 {
+		t.Errorf("catch-up not done / breaker open: %+v %d", st.CatchUp, st.ConsecutiveFailures)
+	}
+}
+
+// Continuous interactive use: the watcher yields at most 5 min in a row.
+func TestEWSYieldIsCappedAndCaseInsensitive(t *testing.T) {
+	h := primed(t, 1)
+	polled := []int{}
+	for i := 0; i < 14; i++ { // 7 minutes, interactive use every 30 s
+		h.advance(30 * time.Second)
+		if err := watch.MarkInteractive(h.dir, "Agent@Example.COM", h.now); err != nil {
+			t.Fatal(err)
+		}
+		before := h.ews.count("")
+		h.mustPoll()
+		if h.ews.count("") > before {
+			polled = append(polled, i)
+		}
+	}
+	// Streak starts at i=0 (09:00:30); 5 min later (i=10) one poll runs anyway.
+	if fmt.Sprint(polled) != "[10]" {
+		t.Errorf("polls ran at %v, want [10]", polled)
+	}
+	log := h.log.String()
+	if !strings.Contains(log, "agent@example.com: interactive use in the last 1m0s; watcher yields (at most 5m0s in a row)") ||
+		!strings.Contains(log, "agent@example.com: yielded to interactive use for 5m0s; polling once anyway") {
+		t.Errorf("missing yield log lines:\n%s", log)
+	}
+}
+
+// A shutdown during the probe does not close the breaker.
+func TestEWSCancelledProbeKeepsTheBreaker(t *testing.T) {
+	h := primed(t, 1)
+	h.ews.inject("503")
+	h.advance(30 * time.Second)
+	_ = h.poll()
+	before := h.state()
+	h.now = before.BackoffUntil.Add(time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = h.eng.Poll(ctx, wmbx)
+	st := h.state()
+	if st.ConsecutiveFailures != before.ConsecutiveFailures || !st.BackoffUntil.Equal(before.BackoffUntil) {
+		t.Errorf("cancelled probe changed the breaker: %d/%v → %d/%v", before.ConsecutiveFailures, before.BackoffUntil, st.ConsecutiveFailures, st.BackoffUntil)
+	}
+}
+
+// A backoff_until far in the future (clock jump, edited file) is clamped to 30 min.
+func TestEWSBackoffUntilIsClampedOnLoad(t *testing.T) {
+	h := primed(t, 1)
+	st := h.state()
+	st.BackoffUntil, st.ConsecutiveFailures = h.now.Add(10*time.Hour), 3
+	if err := watch.NewV2Store(h.dir).Save(wmbx, "inbox", &st); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.mustPoll()
+	h.advance(30*time.Minute + time.Second)
+	h.mustPoll()
+	if n := h.ews.count(""); n != 1 {
+		t.Errorf("after the 30 min cap: %d request(s), want 1 probe", n)
 	}
 }

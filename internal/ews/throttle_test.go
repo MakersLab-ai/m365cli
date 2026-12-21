@@ -206,3 +206,102 @@ func TestSyncInboxIDsIsIdOnlyAndReturnsCreatedOnly(t *testing.T) {
 		t.Errorf("request = %s", *req)
 	}
 }
+
+// Review round 1 (GC 39c28a94): unknown codes are transient, only an
+// allowlist of item codes is per-item (400).
+func TestCodeClassification(t *testing.T) {
+	for code, want := range map[string]struct {
+		status    int
+		throttled bool
+	}{
+		"ErrorServerBusy":                     {503, true},
+		"ErrorExceededConnectionCount":        {503, true},
+		"ErrorExceededSubscriptionCount":      {503, true},
+		"ErrorExceededFindCountLimit":         {503, true},
+		"ErrorTooManyObjectsOpened":           {503, true},
+		"ErrorInsufficientResources":          {503, true},
+		"ErrorADUnavailable":                  {503, false},
+		"ErrorMailboxFailover":                {503, false},
+		"ErrorMailboxMoveInProgress":          {503, false},
+		"ErrorInternalServerError":            {503, false},
+		"ErrorSomethingNobodyKnows":           {503, false},
+		"ErrorInvalidIdMalformed":             {400, false},
+		"ErrorInvalidIdNotAnItemAttachmentId": {400, false},
+		"ErrorCorruptData":                    {400, false},
+		"ErrorItemCorrupt":                    {400, false},
+		"ErrorItemNotFound":                   {404, false},
+		"ErrorInvalidSyncStateData":           {410, false},
+		"ErrorImpersonateUserDenied":          {403, false},
+	} {
+		e := &Error{Code: code, Status: 200}
+		if e.HTTPStatus() != want.status || e.Throttled() != want.throttled {
+			t.Errorf("%s → %d/%v, want %d/%v", code, e.HTTPStatus(), e.Throttled(), want.status, want.throttled)
+		}
+	}
+}
+
+const iseInnerBusyTmpl = `<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>` +
+	`<m:FindItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">` +
+	`<m:ResponseMessages><m:FindItemResponseMessage ResponseClass="Error"><m:MessageText>An internal server error occurred. The operation failed.</m:MessageText>` +
+	`<m:ResponseCode>ErrorInternalServerError</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>` +
+	`<m:MessageXml><t:Value Name="InnerErrorMessageText">The server cannot service this request right now. Try again later.</t:Value>` +
+	`<t:Value Name="InnerErrorResponseCode">ErrorServerBusy</t:Value><t:Value Name="InnerErrorDescriptiveLinkKey">0</t:Value>` +
+	`<t:Value Name="BackOffMilliseconds">4000</t:Value></m:MessageXml>` +
+	`</m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse></s:Body></s:Envelope>`
+
+func TestInternalServerErrorWithInnerBusyIsThrottledAndRetriedInteractively(t *testing.T) {
+	n := 0
+	c, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		n++
+		if n == 1 {
+			_, _ = io.WriteString(w, iseInnerBusyTmpl)
+			return
+		}
+		_, _ = io.WriteString(w, findItemSuccess)
+	})
+	_, err := c.FindInbox(context.Background(), mbx, 5)
+	var e *Error
+	if !errors.As(err, &e) || e.Code != "ErrorServerBusy" || e.BackOff != 4*time.Second || !e.Throttled() {
+		t.Fatalf("want typed busy with 4 s, got %#v", err)
+	}
+	n = 0
+	c.BusyRetryMax = 10 * time.Second
+	c.Sleep = func(context.Context, time.Duration) error { return nil }
+	if _, err := c.FindInbox(context.Background(), mbx, 5); err != nil || n != 2 {
+		t.Fatalf("interactive retry: err=%v requests=%d", err, n)
+	}
+}
+
+func TestFaultWithInnerBusyIsThrottled(t *testing.T) {
+	c, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(500)
+		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault>`+
+			`<faultcode>a:ErrorInternalServerError</faultcode><faultstring>internal</faultstring><detail>`+
+			`<e:ResponseCode xmlns:e="x">ErrorInternalServerError</e:ResponseCode>`+
+			`<t:MessageXml xmlns:t="y"><t:Value Name="InnerErrorResponseCode">ErrorServerBusy</t:Value>`+
+			`<t:Value Name="BackOffMilliseconds">7000</t:Value></t:MessageXml></detail></s:Fault></s:Body></s:Envelope>`)
+	})
+	_, err := c.FindInbox(context.Background(), mbx, 5)
+	var e *Error
+	if !errors.As(err, &e) || e.Code != "ErrorServerBusy" || e.BackOff != 7*time.Second {
+		t.Fatalf("got %#v", err)
+	}
+}
+
+func TestNonSOAP200IsTransientButBrokenSOAPIsUnreadable(t *testing.T) {
+	for body, want := range map[string]struct {
+		status     int
+		unreadable bool
+	}{
+		"<html><body>proxy login</body></html>": {503, false},
+		"":                                      {503, false},
+		`<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><broken`: {400, true},
+	} {
+		c, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) })
+		_, err := c.FindInbox(context.Background(), mbx, 5)
+		var e *Error
+		if !errors.As(err, &e) || e.HTTPStatus() != want.status || e.Unreadable != want.unreadable {
+			t.Errorf("%q: got %#v", body, err)
+		}
+	}
+}

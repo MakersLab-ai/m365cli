@@ -30,6 +30,15 @@ page, up to 500 pages); Exchange answered `ErrorServerBusy` ~2,300 times over
   and retry once, else fail with `Exchange is busy (ErrorServerBusy), retry in
   N s`. They touch `watch/<mailbox>.interactive`; the watcher skips its poll
   for 60 s after that.
+- **Review round 1.** Only item-specific EWS codes drop mail (`fetch_400`);
+  every other code, including unknown ones and `ErrorExceededConnectionCount`
+  & co., backs off and never re-primes. `ErrorInternalServerError` with an
+  inner `ErrorServerBusy` is throttling; a non-SOAP HTTP 200 (proxy page) is
+  transient. A good probe clears only `backoff_until`; the counter and
+  `error_class` reset after a full good poll. Yielding is capped at 5 min in a
+  row and logged; the marker is keyed by the lowercased mailbox. Transient
+  failures don't use up catch-up attempts; `backoff_until` is clamped to 30
+  min on load; a cancelled probe leaves the breaker as it was.
 - **State v2 health keys** (still `version: 2`, omitted while zero):
   `backoff_until`, `consecutive_failures`; `error_class` is `throttled` for
   `ErrorServerBusy` and HTTP 503 on EWS. Graph state files are unchanged.

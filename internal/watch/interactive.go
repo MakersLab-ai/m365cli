@@ -3,6 +3,7 @@ package watch
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -12,8 +13,10 @@ import (
 // while one ran for that mailbox recently. File-based on purpose: no daemon,
 // no IPC; a missing or unreadable marker means "no interactive use".
 
+// interactivePath is keyed by the lowercased mailbox: the CLI and the watcher
+// may spell the same address differently.
 func interactivePath(dir, mailbox string) string {
-	return filepath.Join(dir, sanitize(mailbox)+".interactive")
+	return filepath.Join(dir, sanitize(strings.ToLower(mailbox))+".interactive")
 }
 
 // MarkInteractive records that an interactive command is using mailbox now.

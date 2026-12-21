@@ -235,30 +235,44 @@ they share the account's throttling budget). What is different on EWS:
   needed for the snippet); the hook payload has exactly the fields of the v1
   EWS payload, one message per POST. The catch-up list after a prime is a
   `FindItem` (newest 10) filtered to the anchor.
-- **Circuit breaker.** A transient failure of any request (`ErrorServerBusy`
-  as HTTP 500 fault or as HTTP 200 inner response code, HTTP 429/503/5xx, a
-  timeout, a connection error) ends the poll at once and opens the breaker:
+- **Circuit breaker.** A transient failure of any request ends the poll at
+  once and opens the breaker. Transient means: a throttling code
+  (`ErrorServerBusy` as HTTP 500 fault, as HTTP 200 inner response code, or as
+  `ErrorInternalServerError` with an inner `ErrorServerBusy` in `MessageXml`;
+  `ErrorExceededConnectionCount`, `ErrorExceededSubscriptionCount`,
+  `ErrorExceededFindCountLimit`, `ErrorTooManyObjectsOpened`,
+  `ErrorInsufficientResources`), any other EWS code that is not item-specific
+  (e.g. `ErrorADUnavailable`, `ErrorMailboxFailover`, unknown codes), HTTP
+  429/5xx, an HTTP 200 page that is not SOAP (proxy), a timeout or a connection
+  error. Then
   no request goes to that mailbox before `backoff_until`. The wait is the
   larger of the server's `BackOffMilliseconds` ([EWS throttling](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/ews-throttling-in-exchange))
   and the poll interval doubling per consecutive failure, minus up to 20 %
   jitter, capped at 30 min. `backoff_until` is persisted, so a restarted
-  watcher honours it. The first poll after a backoff is a probe: one
-  SyncFolderItems request, nothing else. If it succeeds the breaker closes
-  (`consecutive_failures` and `backoff_until` are removed) and the next poll
-  runs normally.
+  watcher honours it (a value more than 30 min ahead is clamped). The first
+  poll after a backoff is a probe: one SyncFolderItems request, nothing else.
+  A good probe clears only `backoff_until`; the next poll runs in full. Only a
+  full poll (sync, catch-up, delivery) without a transient failure closes the
+  breaker: `consecutive_failures` and `error_class` are cleared then. So if
+  the cheap sync works but `GetItem` keeps failing, the wait still grows to
+  30 min. Transient failures do not use up the catch-up's 5 attempts.
 - **The agent's own requests come first.** Every interactive command on an
   EWS mailbox (`mail list/read/search/send/...`, `calendar ...`) touches
-  `watch/<mailbox>.interactive`; the watcher skips its poll while that file is
-  less than 60 s old. Interactive commands ignore the watcher's breaker. On
+  `watch/<mailbox>.interactive` (mailbox lowercased); the watcher skips its
+  poll while that file is less than 60 s old, at most 5 min in a row: then one
+  poll runs anyway, so an agent that never pauses cannot starve the watcher. Interactive commands ignore the watcher's breaker. On
   `ErrorServerBusy` they wait the server's `BackOffMilliseconds` once if it is
   at most 10 s and retry once; otherwise they fail with
   `Exchange is busy (ErrorServerBusy), retry in N s`.
 - **One bad mail does not block the mailbox.** Characters that XML 1.0
   forbids (e.g. U+0001 in a mail body, raw or as `&#x1;`) are replaced by
   U+FFFD before a response is parsed. A message whose fetch still cannot be
-  read, or answers an EWS error code for that item, is treated like a Graph
-  `400`: retried, dropped as `fetch_400` after 3 attempts; the cursor has
-  already moved on. `ErrorItemNotFound` is `fetch_404`.
+  read (a broken SOAP envelope), or answers an item-specific EWS code
+  (`ErrorCorruptData`, `ErrorItemCorrupt`, `ErrorInvalidId*`,
+  `ErrorInvalidItemForOperation`), is treated like a Graph `400`: retried,
+  dropped as `fetch_400` after 3 attempts; the cursor has already moved on.
+  `ErrorItemNotFound` is `fetch_404`. Any other code backs off instead of
+  dropping mail.
 - `--folder` is still always the Inbox on EWS (as with v1).
 
 ## State v2
@@ -275,7 +289,7 @@ they share the account's throttling budget). What is different on EWS:
 | `pending` | Found but not yet delivered: id, `found_at`, attempts, per-message fetch backoff, `rejected` (hook 4xx), `bad_requests` (fetch 400) |
 | `catch_up` | Scheduled catch-up: anchor, the ids known before the prime, `found` (stale-round ids) |
 | `last_success_at`, `last_round_completed_at`, `primed_at` | In-sync time, last steady round, last prime |
-| `error_class`, `error_count`, `last_error_at` | `sync_state_lost` / `throttled` / `auth` / `transient` / `other`; reset on success. `throttled` = HTTP 429, and on EWS also `ErrorServerBusy` and HTTP 503 |
+| `error_class`, `error_count`, `last_error_at` | `sync_state_lost` / `throttled` / `auth` / `transient` / `other`; reset on success (on EWS: on a full successful poll). `throttled` = HTTP 429, and on EWS also the throttling codes and HTTP 503 |
 | `backoff_until`, `consecutive_failures` | EWS circuit breaker: no request before `backoff_until` (RFC 3339, UTC); transient failures in a row. Omitted while zero (always on Graph), so older readers see the same file |
 | `stuck_link`, `stuck_since`, `stuck_count` | Backstop: stored link (hash) answering non-transient 4xx since when, how many polls |
 | `deliver_failures`, `deliver_not_before` | Consecutive hook failures and the queue's backoff horizon |
@@ -386,4 +400,10 @@ A monitor must read the `.v2.json` file when it exists.
   ```
   watch <mailbox>: backoff entered (<throttled|transient>, <n> consecutive failure(s)): no request to this mailbox before <RFC3339> (in <duration>) [ts=...]
   m365 mail watch: <mailbox>: backoff left after <n> consecutive failure(s); requests resumed [ts=...]
+  ```
+- EWS yielding to interactive use, once per streak and when the 5 min cap forces a poll:
+
+  ```
+  m365 mail watch: <mailbox>: interactive use in the last 1m0s; watcher yields (at most 5m0s in a row) [ts=...]
+  m365 mail watch: <mailbox>: yielded to interactive use for 5m0s; polling once anyway [ts=...]
   ```

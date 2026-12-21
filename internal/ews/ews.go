@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -155,7 +156,19 @@ func (c *Client) postOnce(ctx context.Context, body []byte) (*envelope, error) {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, &Error{Status: resp.StatusCode, msg: fmt.Sprintf("ews http %s: %s", resp.Status, truncate(respBody))}
 		}
+		if !reSOAPEnvelope.Match(respBody) {
+			// HTTP 200 but no SOAP: a proxy or portal page, not Exchange. That
+			// says nothing about the item; treat it as a transient failure.
+			return nil, &Error{Status: resp.StatusCode, msg: fmt.Sprintf("ews: HTTP %d response is not SOAP (proxy page?): %v", resp.StatusCode, xmlErr)}
+		}
 		return nil, &Error{Status: resp.StatusCode, Unreadable: true, msg: fmt.Sprintf("ews: parse response: %v", xmlErr)}
+	}
+	if env.XMLName.Local != "Envelope" {
+		// Well-formed XML/HTML that is not SOAP: a proxy page, not Exchange.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, &Error{Status: resp.StatusCode, msg: fmt.Sprintf("ews http %s: %s", resp.Status, truncate(respBody))}
+		}
+		return nil, &Error{Status: resp.StatusCode, msg: fmt.Sprintf("ews: HTTP %d response is not SOAP (proxy page?)", resp.StatusCode)}
 	}
 	if f := env.Body.Fault; f != nil {
 		code := strings.TrimSpace(f.Detail.ResponseCode)
@@ -174,6 +187,9 @@ func (c *Client) postOnce(ctx context.Context, body []byte) (*envelope, error) {
 		if strings.HasPrefix(code, "Error") {
 			e.Code = code
 		}
+		if f.Detail.MessageXML.innerBusy() {
+			e.Code = codeServerBusy // ErrorInternalServerError with an inner ErrorServerBusy
+		}
 		return nil, e
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -184,6 +200,9 @@ func (c *Client) postOnce(ctx context.Context, body []byte) (*envelope, error) {
 	}
 	return &env, nil
 }
+
+// reSOAPEnvelope recognises a SOAP envelope start tag with any prefix.
+var reSOAPEnvelope = regexp.MustCompile(`<([A-Za-z_][\w.-]*:)?Envelope[\s>]`)
 
 // requireAllowed enforces the mailbox allowlist before any network I/O — the
 // EWS choke point, mirroring internal/graph. Fail-closed: empty allowlist denies.

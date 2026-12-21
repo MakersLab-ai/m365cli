@@ -40,10 +40,48 @@ func (e *Error) Error() string {
 	return e.msg
 }
 
-// Throttled: the server asked us to slow down (ErrorServerBusy, HTTP 429, or
-// HTTP 503 = IIS request queue full).
+// throttleCodes are the EWS throttling errors (EWS throttling in Exchange,
+// table 3, plus the resource-exhaustion codes Exchange answers under load).
+var throttleCodes = map[string]bool{
+	codeServerBusy:                   true,
+	"ErrorExceededConnectionCount":   true,
+	"ErrorExceededSubscriptionCount": true,
+	"ErrorExceededFindCountLimit":    true,
+	"ErrorTooManyObjectsOpened":      true,
+	"ErrorInsufficientResources":     true,
+}
+
+// itemCodes are the EWS errors that concern this one item (or its id), not
+// the server: retrying it later will not help, so the engine drops it after a
+// few attempts (fetch_400). Everything not listed here or below is treated as
+// transient, so a server under stress never makes us drop mail or re-prime.
+var itemCodes = map[string]bool{
+	"ErrorCorruptData":                         true,
+	"ErrorItemCorrupt":                         true,
+	"ErrorInvalidIdEmpty":                      true,
+	"ErrorInvalidIdMalformed":                  true,
+	"ErrorInvalidIdMalformedEwsLegacyIdFormat": true,
+	"ErrorInvalidIdMonikerTooLong":             true,
+	"ErrorInvalidIdNotAnItemAttachmentId":      true,
+	"ErrorInvalidIdReturnedByResolveNames":     true,
+	"ErrorInvalidIdStoreObjectIdTooLong":       true,
+	"ErrorInvalidIdTooManyAttachmentLevels":    true,
+	"ErrorInvalidIdXml":                        true,
+	"ErrorInvalidItemForOperation":             true,
+}
+
+// authCodes: the service account may not reach this mailbox.
+var authCodes = map[string]bool{
+	"ErrorAccessDenied":          true,
+	"ErrorImpersonateUserDenied": true,
+	"ErrorImpersonationDenied":   true,
+	"ErrorNonExistentMailbox":    true,
+}
+
+// Throttled: the server asked us to slow down (a throttling code, HTTP 429,
+// or HTTP 503 = IIS request queue full).
 func (e *Error) Throttled() bool {
-	return e.Code == codeServerBusy || e.Status == 429 || e.Status == 503
+	return throttleCodes[e.Code] || e.Status == 429 || e.Status == 503
 }
 
 // RetryAfterDuration is the server-requested backoff (0 if none).
@@ -53,35 +91,29 @@ func (e *Error) RetryAfterDuration() time.Duration { return e.BackOff }
 func (e *Error) SyncStateLost() bool { return e.Code == "ErrorInvalidSyncStateData" }
 
 // HTTPStatus maps the EWS error onto the HTTP status the watch engine reasons
-// about: 404 gone, 400 this item is bad, 401/403 auth, 503 busy, 5xx transient.
+// about: 404 gone, 400 this item is bad, 410 lost cursor, 401/403 auth, and
+// 503 for everything else, i.e. throttling and any unknown code (fail safe:
+// back off, never drop mail or re-prime because of an error we don't know).
 func (e *Error) HTTPStatus() int {
 	switch c := e.Code; {
-	case c == codeServerBusy:
-		return 503
 	case c == "ErrorInvalidSyncStateData":
 		return 410
 	case c == "ErrorItemNotFound":
 		return 404
-	case c == "ErrorAccessDenied" || c == "ErrorImpersonateUserDenied" ||
-		c == "ErrorImpersonationDenied" || c == "ErrorNonExistentMailbox":
+	case authCodes[c]:
 		return 403
-	case c == "ErrorTimeoutExpired" || c == "ErrorInternalServerError" ||
-		c == "ErrorInternalServerTransientError" || c == "ErrorMailboxStoreUnavailable" ||
-		c == "ErrorMailboxMoveInProgress" || c == "ErrorConnectionFailed":
-		return 503
+	case itemCodes[c]:
+		return 400
+	case c != "":
+		return 503 // throttling, ErrorADUnavailable, ErrorMailboxFailover, unknown, ...
 	}
 	if e.Unreadable {
-		return 400 // this response (one message) cannot be read; the server is fine
+		return 400 // a SOAP response for this one message cannot be read; the server is fine
 	}
-	if e.Status >= 400 && !(e.Code != "" && e.Status == 500) {
+	if e.Status >= 400 {
 		return e.Status // plain HTTP error (401, 429, 503, ...)
 	}
-	if e.Code != "" {
-		// Any other EWS error code: the request (or this item) is the problem,
-		// not the server's availability.
-		return 400
-	}
-	return e.Status
+	return 503 // HTTP 2xx that is not an EWS answer (proxy page, captive portal)
 }
 
 // messageXML is the MessageXml detail of a fault or response message, e.g.
@@ -91,6 +123,18 @@ type messageXML struct {
 		Name  string `xml:"Name,attr"`
 		Value string `xml:",chardata"`
 	} `xml:"Value"`
+}
+
+// innerBusy: the HTTP 200 shape of throttling — ResponseCode
+// ErrorInternalServerError with an inner ErrorServerBusy in MessageXml
+// (<t:Value Name="InnerErrorResponseCode">ErrorServerBusy</t:Value>).
+func (m messageXML) innerBusy() bool {
+	for _, v := range m.Values {
+		if strings.HasSuffix(v.Name, "ResponseCode") && strings.TrimSpace(v.Value) == codeServerBusy {
+			return true
+		}
+	}
+	return false
 }
 
 func (m messageXML) backOff() time.Duration {
@@ -127,7 +171,9 @@ type anyResponse struct {
 }
 
 // innerBusy returns a typed ErrorServerBusy when any response message of a
-// (HTTP 200) response carries it. Throttling concerns the whole request, so
+// (HTTP 200) response carries it, directly or as the inner code of an
+// ErrorInternalServerError ("HTTP 200 … ErrorInternalServerError error code.
+// An inner ErrorServerBusy error code may be present", EWS throttling doc). Throttling concerns the whole request, so
 // one busy message makes the request busy.
 func innerBusy(body []byte) error {
 	if !bytes.Contains(body, []byte(codeServerBusy)) {
@@ -138,7 +184,7 @@ func innerBusy(body []byte) error {
 		return nil
 	}
 	for _, m := range r.Body.Resp.Messages.Items {
-		if strings.TrimSpace(m.ResponseCode) == codeServerBusy {
+		if strings.TrimSpace(m.ResponseCode) == codeServerBusy || m.MessageXML.innerBusy() {
 			return &Error{Code: codeServerBusy, Status: 200, BackOff: m.MessageXML.backOff()}
 		}
 	}
