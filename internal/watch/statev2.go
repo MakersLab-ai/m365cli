@@ -36,6 +36,12 @@ type PendingMsg struct {
 	// BadRequests counts 400 answers to this message's fetch; at
 	// maxBadRequests it is dropped with reason "fetch_400".
 	BadRequests int `json:"bad_requests,omitempty"`
+	// PeerOK (breaker on): another message's fetch succeeded since this one
+	// last failed. A transient failure then counts in TransientFails (the
+	// message, not the server, is the problem); at maxTransientFails it is
+	// dropped with reason "fetch_failed".
+	PeerOK         bool `json:"peer_ok,omitempty"`
+	TransientFails int  `json:"transient_fails,omitempty"`
 }
 
 // CatchUp is a pending catch-up after a (re-)prime: once the prime has a
@@ -114,7 +120,7 @@ type StateV2 struct {
 	// Dropped mail (found but never delivered), for monitoring. DroppedTotal
 	// only grows (carried over when a corrupt state is reset); DroppedByReason
 	// keys: expired_24h, too_old, rejected, pending_cap, fetch_404, fetch_400,
-	// state_reset. LastDroppedCount is the number dropped in the
+	// fetch_failed, state_reset. LastDroppedCount is the number dropped in the
 	// poll at LastDroppedAt.
 	DroppedTotal     int            `json:"dropped_total,omitempty"`
 	LastDroppedAt    time.Time      `json:"last_dropped_at,omitzero"`

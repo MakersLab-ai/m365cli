@@ -53,6 +53,8 @@ type fakeEWS struct {
 	// always[op] is applied to every request of that operation (after the
 	// one-shot faults), e.g. always["GetItem"] = "busy-inner:1000".
 	always map[string]string
+	// failID[id] is applied to every GetItem of that message (poison mail).
+	failID map[string]string
 	slow   time.Duration
 }
 
@@ -158,6 +160,11 @@ func (f *fakeEWS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if fault == "" && f.always != nil {
 		fault = f.always[op]
+	}
+	if fault == "" && op == "GetItem" && f.failID != nil {
+		if m := reItemID.FindStringSubmatch(body); m != nil {
+			fault = f.failID[m[1]]
+		}
 	}
 	slow := f.slow
 	f.mu.Unlock()
@@ -804,8 +811,8 @@ func TestEWSBackoffGrowsWhenOnlyGetItemFails(t *testing.T) {
 	h.ews.always = map[string]string{"GetItem": "busy-inner:1000"}
 	var waits []time.Duration
 	last := 0
-	for i := 0; i < 40 && len(waits) < 9; i++ {
-		h.advance(time.Second)
+	for i := 0; i < 400 && len(waits) < 9; i++ {
+		h.advance(30 * time.Second) // poll interval
 		if st := h.state(); h.now.Before(st.BackoffUntil) {
 			h.now = st.BackoffUntil
 		}
@@ -936,5 +943,132 @@ func TestEWSBackoffUntilIsClampedOnLoad(t *testing.T) {
 	h.mustPoll()
 	if n := h.ews.count(""); n != 1 {
 		t.Errorf("after the 30 min cap: %d request(s), want 1 probe", n)
+	}
+}
+
+// Review round 2 (GC 39c28a94) ------------------------------------------------
+
+// A poison mail whose GetItem always fails transiently does not block newer
+// mail, and is dropped as fetch_failed once other fetches keep succeeding.
+func TestEWSPoisonMailDoesNotBlockTheQueueAndIsDroppedAsFetchFailed(t *testing.T) {
+	h := primed(t, 1)
+	h.ews.add("poison", h.now, "x")
+	h.ews.add("good-0", h.now, "fine")
+	h.ews.failID = map[string]string{"poison": "code:ErrorInternalServerError"}
+	start := h.now
+	var firstGood time.Duration
+	n := 1
+	for i := 0; i < 600; i++ { // 5 h of 30 s polls, new mail every 5 min
+		h.advance(30 * time.Second)
+		if i%10 == 9 {
+			h.ews.add(fmt.Sprintf("good-%d", n), h.now, "fine")
+			n++
+		}
+		_ = h.poll()
+		if firstGood == 0 {
+			for _, p := range h.hook.all() {
+				if strings.Contains(p, `"id":"good-0"`) {
+					firstGood = h.now.Sub(start)
+				}
+			}
+		}
+		if h.state().DroppedByReason["fetch_failed"] == 1 {
+			break
+		}
+	}
+	if firstGood == 0 || firstGood > 3*time.Minute {
+		t.Errorf("good mail behind the poison delivered after %s, want within 3 min", firstGood)
+	}
+	st := h.state()
+	if st.DroppedByReason["fetch_failed"] != 1 || st.DroppedTotal != 1 {
+		t.Fatalf("poison not dropped as fetch_failed: %v", st.DroppedByReason)
+	}
+	for _, p := range st.Pending {
+		if p.ID == "poison" {
+			t.Error("poison still pending")
+		}
+	}
+	got := map[string]bool{}
+	for _, p := range h.hook.all() {
+		var doc struct{ Messages []struct{ ID string } }
+		_ = json.Unmarshal([]byte(p), &doc)
+		got[doc.Messages[0].ID] = true
+	}
+	if got["poison"] {
+		t.Error("poison delivered")
+	}
+	// Every good mail found before the drop was delivered or is still pending.
+	pending := map[string]bool{}
+	for _, p := range st.Pending {
+		pending[p.ID] = true
+	}
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("good-%d", i)
+		if !got[id] && !pending[id] && i < n-1 {
+			t.Errorf("%s lost", id)
+		}
+	}
+	if !strings.Contains(h.log.String(), "its fetch failed 5 times while other messages were fetched fine") {
+		t.Errorf("missing drop log line:\n%s", h.log)
+	}
+	if strings.Contains(h.log.String(), "poison") {
+		t.Error("message id in the log")
+	}
+}
+
+// If every fetch fails it stays the server's problem: nothing is dropped and
+// the backoff grows to the cap.
+func TestEWSAllFetchesFailingDropNothingAndBackoffGrowsToCap(t *testing.T) {
+	h := primed(t, 1)
+	h.ews.add("a", h.now, "x")
+	h.ews.add("b", h.now, "y")
+	h.ews.always = map[string]string{"GetItem": "code:ErrorInternalServerError"}
+	capped := 0
+	for i := 0; i < 2000 && capped < 3; i++ { // < 24 h
+		h.advance(30 * time.Second)
+		if st := h.state(); h.now.Before(st.BackoffUntil) {
+			h.now = st.BackoffUntil
+		}
+		before := h.state().ConsecutiveFailures
+		_ = h.poll()
+		if st := h.state(); st.ConsecutiveFailures > before && st.BackoffUntil.Sub(h.now) == 30*time.Minute {
+			capped++
+		}
+	}
+	st := h.state()
+	if capped < 3 {
+		t.Errorf("backoff never reached the 30 min cap (failures=%d)", st.ConsecutiveFailures)
+	}
+	if st.DroppedTotal != 0 || len(st.Pending) != 2 {
+		t.Errorf("dropped=%v pending=%d, want nothing dropped", st.DroppedByReason, len(st.Pending))
+	}
+	if h.now.Sub(time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)) >= 24*time.Hour {
+		t.Fatal("test ran into the 24 h expiry; shorten it")
+	}
+}
+
+// A forced poll that lands inside an open backoff sends nothing and does not
+// restart the 5-min yield streak: the first poll after the backoff runs.
+func TestEWSForcedYieldPollInsideBackoffDoesNotRestartTheStreak(t *testing.T) {
+	h := primed(t, 1)
+	h.advance(30 * time.Second)
+	h.ews.inject("busy-fault:420000") // 7 min
+	_ = h.poll()
+	h.restart() // only the persisted backoff_until remains (no in-memory Retry-After)
+	until := h.state().BackoffUntil
+	sentAt := time.Time{}
+	for i := 0; i < 30 && sentAt.IsZero(); i++ {
+		h.advance(30 * time.Second)
+		if err := watch.MarkInteractive(h.dir, wmbx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		before := h.ews.count("")
+		_ = h.poll()
+		if h.ews.count("") > before {
+			sentAt = h.now
+		}
+	}
+	if sentAt.IsZero() || sentAt.Sub(until) >= 30*time.Second {
+		t.Errorf("first request at %v, backoff until %v: want the first poll after the backoff", sentAt, until)
 	}
 }

@@ -260,7 +260,10 @@ they share the account's throttling budget). What is different on EWS:
   EWS mailbox (`mail list/read/search/send/...`, `calendar ...`) touches
   `watch/<mailbox>.interactive` (mailbox lowercased); the watcher skips its
   poll while that file is less than 60 s old, at most 5 min in a row: then one
-  poll runs anyway, so an agent that never pauses cannot starve the watcher. Interactive commands ignore the watcher's breaker. On
+  poll runs anyway, so an agent that never pauses cannot starve the watcher.
+  If that forced poll lands inside an open backoff it sends nothing, and the
+  next poll after the backoff runs instead (the streak restarts only once a
+  request was sent). Interactive commands ignore the watcher's breaker. On
   `ErrorServerBusy` they wait the server's `BackOffMilliseconds` once if it is
   at most 10 s and retry once; otherwise they fail with
   `Exchange is busy (ErrorServerBusy), retry in N s`.
@@ -273,6 +276,15 @@ they share the account's throttling budget). What is different on EWS:
   dropped as `fetch_400` after 3 attempts; the cursor has already moved on.
   `ErrorItemNotFound` is `fetch_404`. Any other code backs off instead of
   dropping mail.
+- **A message that keeps failing does not block the queue.** When a fetch
+  opens the breaker, that message waits until after the backoff plus its own
+  backoff plus one interval, so the next full poll fetches the other pending
+  mail first. If its fetch fails again after another fetch succeeded in
+  between (`peer_ok`), the breaker stays closed, the message is skipped and the
+  failure is counted (`transient_fails`); after 5 such failures it is dropped
+  as `fetch_failed`. If every fetch fails, it stays the server's problem:
+  nothing is dropped, the breaker grows to 30 min. A poll that only skipped a
+  message still backing off keeps `consecutive_failures`.
 - `--folder` is still always the Inbox on EWS (as with v1).
 
 ## State v2
@@ -286,7 +298,7 @@ they share the account's throttling budget). What is different on EWS:
 | `priming`, `prime_started_at`, `prime_restarts`, `floor` | Prime in progress (original start, restarts of its own links); floor for moved-in old mail |
 | `stale_round`, `stale_found` | Round after > 48 h without success: ids only marked seen; catch-up delivers the newest 10 |
 | `seen` | Recent ids, append order; the newest 2000 are kept |
-| `pending` | Found but not yet delivered: id, `found_at`, attempts, per-message fetch backoff, `rejected` (hook 4xx), `bad_requests` (fetch 400) |
+| `pending` | Found but not yet delivered: id, `found_at`, attempts, per-message fetch backoff, `rejected` (hook 4xx), `bad_requests` (fetch 400); EWS: `peer_ok`, `transient_fails` (see EWS) |
 | `catch_up` | Scheduled catch-up: anchor, the ids known before the prime, `found` (stale-round ids) |
 | `last_success_at`, `last_round_completed_at`, `primed_at` | In-sync time, last steady round, last prime |
 | `error_class`, `error_count`, `last_error_at` | `sync_state_lost` / `throttled` / `auth` / `transient` / `other`; reset on success (on EWS: on a full successful poll). `throttled` = HTTP 429, and on EWS also the throttling codes and HTTP 503 |
@@ -340,6 +352,7 @@ counted:
 | `rejected` | the hook answered 4xx five times for this message | yes |
 | `pending_cap` | more than 500 undelivered; oldest dropped | yes |
 | `fetch_400` | the message fetch answered 400 three times (EWS: an error code for that item, or a response that could not be read) | yes |
+| `fetch_failed` | EWS: the message's fetch failed transiently 5 times, each time while other messages were fetched fine in between (the message, not the server, is the problem) | yes |
 | `state_reset` | undelivered mail lost when a corrupt state file was reset (1 if unknown) | yes |
 | `too_old` | received before `now - 24h` or before the floor (long stop, stalled prime, moved-in old mail); a stale round's mail beyond the catch-up cap, or all of it if that catch-up gives up | informational, by design |
 | `fetch_404` | moved or deleted before it could be delivered | informational |

@@ -39,6 +39,12 @@ page, up to 500 pages); Exchange answered `ErrorServerBusy` ~2,300 times over
   row and logged; the marker is keyed by the lowercased mailbox. Transient
   failures don't use up catch-up attempts; `backoff_until` is clamped to 30
   min on load; a cancelled probe leaves the breaker as it was.
+- **Review round 2.** A message whose fetch keeps failing transiently no
+  longer blocks newer mail: after it opens the breaker it waits past the
+  backoff, and repeated failures while other fetches succeed are counted and
+  dropped as `fetch_failed` (5×) without opening the breaker. If every fetch
+  fails nothing is dropped and the breaker grows. A forced yield poll inside a
+  backoff no longer restarts the 5-min streak.
 - **State v2 health keys** (still `version: 2`, omitted while zero):
   `backoff_until`, `consecutive_failures`; `error_class` is `throttled` for
   `ErrorServerBusy` and HTTP 503 on EWS. Graph state files are unchanged.
